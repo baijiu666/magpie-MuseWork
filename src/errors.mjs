@@ -105,13 +105,23 @@ export function chatErrorStatus(error) {
   return status >= 500 ? status : 502
 }
 
-/** 非登录问题的 401：告诉宿主「别标账号」。 */
+const AUTH_CODE = /INVALID_TOKEN|TOKEN_EXPIRED|SESSION_EXPIRED|UNAUTHORIZED|LOGIN_REQUIRED|INVALID_CREDENTIALS|WRONG_PASSWORD/
+// 没有业务码时只能看原文，但至少要把 "Please sign in again" 这类认出来。
+const AUTH_TEXT = /unauthor|sign[\s-]?in|log[\s-]?in|登录|凭据|credential|token|session|expired/i
+
+/**
+ * 非登录问题的 401/403：告诉宿主「别把账号标成失效」。
+ * 优先看业务码；没有码或码不认识时再看原文。
+ */
 export function signInHeaders(error) {
   const status = Number(error?.status) || 0
   if (status !== 401 && status !== 403) return {}
-  const text = String(error?.message || "")
-  const authish = /unauthor|登录|凭据|credential|token|session|expired/i.test(text)
-  return authish ? {} : { "X-Magpie-Sign-In": "kept" }
+  if (error?.sessionExpired || error?.accountDisabled) return {}
+  const code = String(error?.upstreamCode || error?.code || "")
+  if (AUTH_CODE.test(code.toUpperCase())) return {}
+  if (status === 401 && (AUTH_TEXT.test(code) || AUTH_TEXT.test(String(error?.message || "")))) return {}
+  // 403（套餐/权限/审核）或没有鉴权语义的 401：保持登录态，别换号。
+  return { "X-Magpie-Sign-In": "kept" }
 }
 
 export function errorResponse(message, status, code, headers = {}) {

@@ -126,16 +126,27 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
       limiter = createLimiter(DEFAULT_MAX_CONCURRENCY)
       limiters.set(key, limiter)
       if (limiters.size > 64) {
-        dropLimiter(limiters.keys().next().value)
+        // 只淘汰空闲闸门；正在跑/排队的账号不能被拆掉，否则会多出一个并发槽。
+        for (const [oldKey, old] of limiters) {
+          if (oldKey === key) continue
+          if (old.active === 0 && old.pending === 0) {
+            dropLimiter(oldKey)
+            break
+          }
+        }
         recomputeMaxConcurrency()
       }
     }
     limiterSeen.set(key, Date.now())
     return limiter
   }
-  /** 账号明确失效（刷新 401 / 请求 401）时立刻移除它的闸门。 */
+  /** 账号明确失效（刷新 401 / 请求 401）时移除它的闸门；还有请求在飞就先留着。 */
   const forgetLimiter = (auth) => {
-    if (dropLimiter(cacheKeyOf(auth) || "default")) recomputeMaxConcurrency()
+    const key = cacheKeyOf(auth) || "default"
+    const limiter = limiters.get(key)
+    if (!limiter || limiter.active > 0 || limiter.pending > 0) return
+    dropLimiter(key)
+    recomputeMaxConcurrency()
   }
   cacheCleaners.add(() => {
     catalogCache.clear()
