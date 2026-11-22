@@ -98,7 +98,7 @@ magpie plugin login musework
 ## 开发
 
 ```bash
-npm test                 # 78 个测试
+npm test                 # 80 个测试
 node scripts/probe.mjs   # 用本机客户端登录态跑真机链路
 MAGPIE_MUSEWORK_TOKEN_FILE=token.txt node scripts/probe.mjs --plain --image --usage
 ```

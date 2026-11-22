@@ -95,11 +95,26 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
   // 账号级并发闸门：上游套餐 max_concurrent_sessions 是**每账号**的，
   // 所以按 uid 各建一个；多个账号同时用时互不排队。
   const limiters = new Map()
-  // 宿主只有一个 provider 级并发数：取所有账号当前 limit 的最大值。
+  const limiterSeen = new Map()
+  // 宿主没有「账号登出」回调：超过 30 分钟没再出现的账号从全局并发数里剔除。
+  // 只剔除空闲的（没有在飞/排队的请求），避免长流式请求结束后冒出第二个闸门。
+  const ACCOUNT_IDLE_TTL = 30 * 60_000
+  const dropLimiter = (key) => {
+    const removed = limiters.delete(key)
+    limiterSeen.delete(key)
+    return removed
+  }
+  // 宿主只有一个 provider 级并发数：取所有活跃账号当前 limit 的最大值。
   // 用 max 而不是单调递增，账号降级后能跟着回落，同时不拖慢其他高并发账号。
   const recomputeMaxConcurrency = () => {
+    const now = Date.now()
     let max = DEFAULT_MAX_CONCURRENCY
-    for (const limiter of limiters.values()) {
+    for (const [key, limiter] of limiters) {
+      const idle = limiter.active === 0 && limiter.pending === 0
+      if (idle && now - (limiterSeen.get(key) || 0) > ACCOUNT_IDLE_TTL) {
+        dropLimiter(key)
+        continue
+      }
       if (limiter.limit > max) max = limiter.limit
     }
     maxConcurrency = max
@@ -111,15 +126,21 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
       limiter = createLimiter(DEFAULT_MAX_CONCURRENCY)
       limiters.set(key, limiter)
       if (limiters.size > 64) {
-        limiters.delete(limiters.keys().next().value)
+        dropLimiter(limiters.keys().next().value)
         recomputeMaxConcurrency()
       }
     }
+    limiterSeen.set(key, Date.now())
     return limiter
+  }
+  /** 账号明确失效（刷新 401 / 请求 401）时立刻移除它的闸门。 */
+  const forgetLimiter = (auth) => {
+    if (dropLimiter(cacheKeyOf(auth) || "default")) recomputeMaxConcurrency()
   }
   cacheCleaners.add(() => {
     catalogCache.clear()
     limiters.clear()
+    limiterSeen.clear()
     maxConcurrency = DEFAULT_MAX_CONCURRENCY
   })
 
@@ -201,6 +222,8 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
       provider: PROVIDER,
       icon: ICON,
       get maxConcurrency() {
+        // 每次读取时顺手剔除长时间没出现的账号（登出后没有回调）。
+        recomputeMaxConcurrency()
         return maxConcurrency
       },
       // 续期提前量 = token 寿命的一半，最少 1 分钟、最多 24 小时。
@@ -355,6 +378,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
           }
         } catch (error) {
           if (isAuthFailure(error)) {
+            forgetLimiter(auth)
             throw Object.assign(new Error("MuseWork 登录已失效，请重新登录"), { signIn: "expired" })
           }
           return undefined
@@ -443,6 +467,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
             } catch (error) {
               release?.()
               signal?.throwIfAborted?.()
+              if (isAuthFailure(error)) forgetLimiter(fresh)
               return errorResponse(
                 error?.message || String(error),
                 chatErrorStatus(error),
@@ -477,6 +502,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
             return { error: "MuseWork 账号已被封禁/禁用", windows: [] }
           }
           if (isAuthFailure(error)) {
+            forgetLimiter(auth)
             return { error: "MuseWork 登录已失效，请重新登录", windows: [], signIn: "expired" }
           }
           return { error: String(error?.message ?? error), windows: [] }
@@ -524,6 +550,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
             return { outcome: "failed", message: "MuseWork 账号已被封禁/禁用" }
           }
           if (isAuthFailure(error)) {
+            forgetLimiter(auth)
             return { outcome: "failed", message: "MuseWork 登录已失效，请重新登录" }
           }
           return { outcome: "failed", message: String(error?.message ?? error) }

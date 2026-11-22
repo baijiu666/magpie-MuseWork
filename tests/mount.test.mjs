@@ -53,6 +53,7 @@ function fakeFetch({
   chatStatus = null,
   dailyClaimed = false,
   subscription = { maxConcurrentSessions: 1, maxConcurrentTasks: 1 },
+  refreshStatus = null,
 } = {}) {
   const calls = []
   const impl = async (input, init = {}) => {
@@ -63,6 +64,9 @@ function fakeFetch({
 
     if (url.endsWith("/api/v1/users/self")) {
       return jsonResponse({ data: { id: "10000000001", email: "user@example.com", nickname: "user1" } })
+    }
+    if (refreshStatus && url.endsWith("/api/v1/auth/tokens/refresh")) {
+      return jsonResponse({ code: "USER_INVALID_TOKEN", message: "invalid token" }, refreshStatus)
     }
     if (url.endsWith("/api/v1/daily-rewards/status")) {
       return jsonResponse({
@@ -294,6 +298,36 @@ test("maxConcurrency 取账号 limiter 最大值，降级后回落", async () =>
   quota.maxConcurrentTasks = 1
   clearUsageCache(auth.uid)
   await plugin.auth.usage(async () => auth)
+  assert.equal(plugin.auth.maxConcurrency, 1)
+})
+
+test("maxConcurrency 剔除 30 分钟没再出现的账号", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  const quota = { maxConcurrentSessions: 5, maxConcurrentTasks: 5 }
+  const { impl } = fakeFetch({ subscription: quota })
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const auth = authObject()
+
+  clearUsageCache(auth.uid)
+  await plugin.auth.usage(async () => auth)
+  assert.equal(plugin.auth.maxConcurrency, 5)
+
+  // 账号登出没有回调：超过空闲窗口后，全局并发数应回落到默认值。
+  t.mock.timers.tick(31 * 60_000)
+  assert.equal(plugin.auth.maxConcurrency, 1)
+})
+
+test("账号刷新 401 时立刻移除并发闸门", async () => {
+  const quota = { maxConcurrentSessions: 5, maxConcurrentTasks: 5 }
+  const { impl } = fakeFetch({ subscription: quota, refreshStatus: 401 })
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const auth = authObject()
+
+  clearUsageCache(auth.uid)
+  await plugin.auth.usage(async () => auth)
+  assert.equal(plugin.auth.maxConcurrency, 5)
+
+  await assert.rejects(plugin.auth.refresh(auth), /登录已失效/)
   assert.equal(plugin.auth.maxConcurrency, 1)
 })
 
