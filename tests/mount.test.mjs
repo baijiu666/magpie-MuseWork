@@ -12,6 +12,7 @@ process.on("exit", () => {
 
 const { MuseWorkAuthPlugin, _internal } = await import("../index.mjs")
 const { clearAgentCache } = await import("../src/catalog.mjs")
+const { clearUsageCache } = await import("../src/usage.mjs")
 
 function jwt(payload) {
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")
@@ -47,7 +48,12 @@ const CHAT_FRAMES = [
   sse("session.idle", { session_id: "s1" }, 5),
 ]
 
-function fakeFetch({ chatFrames = CHAT_FRAMES, chatStatus = null, dailyClaimed = false } = {}) {
+function fakeFetch({
+  chatFrames = CHAT_FRAMES,
+  chatStatus = null,
+  dailyClaimed = false,
+  subscription = { maxConcurrentSessions: 1, maxConcurrentTasks: 1 },
+} = {}) {
   const calls = []
   const impl = async (input, init = {}) => {
     const url = typeof input === "string" ? input : String(input?.url || "")
@@ -138,7 +144,11 @@ function fakeFetch({ chatFrames = CHAT_FRAMES, chatStatus = null, dailyClaimed =
         data: {
           tier_label: "Free",
           plan_tier: "free",
-          quota: { daily_credits: 100, max_concurrent_tasks: 1, max_concurrent_sessions: 1 },
+          quota: {
+            daily_credits: 100,
+            max_concurrent_tasks: subscription.maxConcurrentTasks,
+            max_concurrent_sessions: subscription.maxConcurrentSessions,
+          },
         },
       })
     }
@@ -267,6 +277,24 @@ test("usage 给出积分窗口", async () => {
   assert.equal(window.limit, 300)
   assert.ok(Number.isFinite(window.used))
   assert.match(window.display, /291 \/ 300 积分/)
+})
+
+test("maxConcurrency 取账号 limiter 最大值，降级后回落", async () => {
+  const quota = { maxConcurrentSessions: 5, maxConcurrentTasks: 5 }
+  const { impl } = fakeFetch({ subscription: quota })
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const auth = authObject()
+
+  clearUsageCache(auth.uid)
+  await plugin.auth.usage(async () => auth)
+  assert.equal(plugin.auth.maxConcurrency, 5)
+
+  // 套餐降级：同一个账号再拉一次额度，全局并发数应跟着降到 1。
+  quota.maxConcurrentSessions = 1
+  quota.maxConcurrentTasks = 1
+  clearUsageCache(auth.uid)
+  await plugin.auth.usage(async () => auth)
+  assert.equal(plugin.auth.maxConcurrency, 1)
 })
 
 test("checkin 可领取时真正领取并返回 claimed", async () => {

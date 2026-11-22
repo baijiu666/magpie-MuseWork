@@ -95,19 +95,32 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
   // 账号级并发闸门：上游套餐 max_concurrent_sessions 是**每账号**的，
   // 所以按 uid 各建一个；多个账号同时用时互不排队。
   const limiters = new Map()
+  // 宿主只有一个 provider 级并发数：取所有账号当前 limit 的最大值。
+  // 用 max 而不是单调递增，账号降级后能跟着回落，同时不拖慢其他高并发账号。
+  const recomputeMaxConcurrency = () => {
+    let max = DEFAULT_MAX_CONCURRENCY
+    for (const limiter of limiters.values()) {
+      if (limiter.limit > max) max = limiter.limit
+    }
+    maxConcurrency = max
+  }
   const limiterOf = (auth) => {
     const key = cacheKeyOf(auth) || "default"
     let limiter = limiters.get(key)
     if (!limiter) {
       limiter = createLimiter(DEFAULT_MAX_CONCURRENCY)
       limiters.set(key, limiter)
-      if (limiters.size > 64) limiters.delete(limiters.keys().next().value)
+      if (limiters.size > 64) {
+        limiters.delete(limiters.keys().next().value)
+        recomputeMaxConcurrency()
+      }
     }
     return limiter
   }
   cacheCleaners.add(() => {
     catalogCache.clear()
     limiters.clear()
+    maxConcurrency = DEFAULT_MAX_CONCURRENCY
   })
 
   const syncTtl = (auth) => {
@@ -455,7 +468,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
               const limit = subscription?.maxConcurrentSessions || subscription?.maxConcurrentTasks
               if (limit) {
                 limiterOf(auth).setLimit(Math.min(limit, 1000))
-                maxConcurrency = Math.max(maxConcurrency, Math.min(limit, 1000))
+                recomputeMaxConcurrency()
               }
             },
           })
