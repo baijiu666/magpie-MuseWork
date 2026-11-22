@@ -12,7 +12,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { refreshAccess } from "./auth.mjs"
+import { normalizeCredential, refreshAccess } from "./auth.mjs"
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -149,21 +149,14 @@ export function findBrowser(
 
 /** 解析 localStorage.musa_auth（纯函数，方便测试）。 */
 export function parseMusaAuth(raw, uidHint = "") {
-  let value = raw
-  if (typeof value === "string") {
-    try { value = JSON.parse(value) } catch { return null }
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null
-  const access = typeof value.access_token === "string" ? value.access_token.trim() : ""
-  if (!access || !access.includes(".")) return null
-  const expires = Number(value.expires_at)
-  return {
-    access,
-    refresh: "",
-    expires: Number.isFinite(expires) && expires > 0 ? expires : 0,
-    uid: String(uidHint || "").trim(),
+  const cred = normalizeCredential(raw, {
     source: "browser",
-  }
+    accountId: uidHint,
+    requireJwt: true,
+  })
+  if (!cred) return null
+  // 网页登录的 uid 优先用 localStorage.musa_uid，没有再从 JWT 里取。
+  return { ...cred, uid: cred.accountId }
 }
 
 async function waitForFile(file, timeoutMs) {

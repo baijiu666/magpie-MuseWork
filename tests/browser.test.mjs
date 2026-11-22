@@ -24,9 +24,11 @@ test("parseMusaAuth 拒绝空值 / 非法 / 非 JWT", () => {
   assert.equal(parseMusaAuth(JSON.stringify([1, 2])), null)
 })
 
-test("parseMusaAuth 缺 expires_at 时给 0（交给 token 自己兜底）", () => {
+test("parseMusaAuth 缺 expires_at 时用 JWT exp（没有 exp 则为 0）", () => {
   const cred = parseMusaAuth(JSON.stringify({ access_token: ACCESS }))
   assert.equal(cred.expires, 0)
+  // 没有 musa_uid 时，uid 从 JWT 的 user_id 声明里取。
+  assert.equal(cred.uid, "92794729483")
 })
 
 test("MAGPIE_MUSEWORK_BROWSER 覆盖候选列表", () => {

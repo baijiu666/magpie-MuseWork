@@ -45,19 +45,38 @@ export function tokenExpiresAt(token) {
   return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0
 }
 
-function normalizeTokenFile(value, source) {
-  if (!value) return null
-  const access = typeof value.access_token === "string" ? value.access_token.trim() : ""
+/**
+ * 凭据归一化：客户端 auth-token.json、粘贴的 JSON、网页 localStorage.musa_auth 共用。
+ *
+ * @param {unknown} value 对象或 JSON 字符串
+ * @param {object} [options]
+ * @param {string} [options.source] 来源标记（active / legacy / users / pasted-json / browser）
+ * @param {string} [options.accountId] 外部已知 uid（如 localStorage.musa_uid），优先于 JWT 声明
+ * @param {boolean} [options.requireJwt] true：access 必须是 JWT 形状（网页 localStorage 用）
+ * @param {boolean} [options.checkSession] true：客户端 token 文件检查 credential_session.loggedIn
+ */
+export function normalizeCredential(value, {
+  source = "",
+  accountId = "",
+  requireJwt = false,
+  checkSession = false,
+} = {}) {
+  let parsed = value
+  if (typeof parsed === "string") {
+    try { parsed = JSON.parse(parsed) } catch { return null }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+  const access = typeof parsed.access_token === "string" ? parsed.access_token.trim() : ""
   if (!access) return null
-  const session = value.credential_session
-  if (session && typeof session === "object" && session.loggedIn === false) return null
+  if (requireJwt && !access.includes(".")) return null
+  const session = parsed.credential_session
+  if (checkSession && session && typeof session === "object" && session.loggedIn === false) return null
+  const expiresAt = Number(parsed.expires_at)
   return {
     access,
-    refresh: typeof value.refresh_token === "string" ? value.refresh_token.trim() : "",
-    expires: Number.isFinite(Number(value.expires_at)) && Number(value.expires_at) > 0
-      ? Number(value.expires_at)
-      : tokenExpiresAt(access),
-    accountId: userIdOf(access),
+    refresh: typeof parsed.refresh_token === "string" ? parsed.refresh_token.trim() : "",
+    expires: Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : tokenExpiresAt(access),
+    accountId: String(accountId || "").trim() || userIdOf(access),
     source,
   }
 }
@@ -91,12 +110,13 @@ export function readLocalAccounts(env = process.env) {
     seen.add(key)
     out.push(cred)
   }
+  const credOf = (file, source) => normalizeCredential(readFileOnce(file), { source, checkSession: true })
 
   if (scope) {
     const dir = localUserDirName(scope)
-    if (dir) push(normalizeTokenFile(readFileOnce(path.join(home, "users", dir, "auth-token.json")), "active"))
+    if (dir) push(credOf(path.join(home, "users", dir, "auth-token.json"), "active"))
   }
-  push(normalizeTokenFile(readFileOnce(path.join(home, "auth-token.json")), "legacy"))
+  push(credOf(path.join(home, "auth-token.json"), "legacy"))
 
   // 其余账号：users/* 按 auth-token.json 的 mtime 从新到旧。
   try {
@@ -108,7 +128,7 @@ export function readLocalAccounts(env = process.env) {
       try { mtime = fs.statSync(file).mtimeMs } catch {}
       return { file, mtime }
     }).sort((a, b) => b.mtime - a.mtime)
-    for (const { file } of ranked) push(normalizeTokenFile(readFileOnce(file), "users"))
+    for (const { file } of ranked) push(credOf(file, "users"))
   } catch {
     // 没有客户端数据目录：走浏览器 / token 登录
   }
@@ -122,7 +142,7 @@ export function parseTokenInput(raw) {
   if (text.startsWith("{")) {
     let json = null
     try { json = JSON.parse(text) } catch { json = null }
-    const cred = normalizeTokenFile(json, "pasted-json")
+    const cred = normalizeCredential(json, { source: "pasted-json", checkSession: true })
     if (!cred) throw upstreamError("粘贴的 auth-token.json 里没有 access_token", 400, { code: "invalid_request" })
     return cred
   }
@@ -131,13 +151,7 @@ export function parseTokenInput(raw) {
   if (!access || !access.includes(".")) {
     throw upstreamError("这不像 MuseWork 的 access_token（应为 JWT，形如 xxx.yyy.zzz）", 400, { code: "invalid_request" })
   }
-  return {
-    access,
-    refresh: "",
-    expires: tokenExpiresAt(access),
-    accountId: userIdOf(access),
-    source: "pasted",
-  }
+  return normalizeCredential({ access_token: access }, { source: "pasted", requireJwt: true })
 }
 
 /** 当前账号资料：GET /api/v1/users/self */

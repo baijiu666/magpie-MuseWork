@@ -8,6 +8,7 @@ import {
   accountNameOf,
   jwtPayload,
   maskPhone,
+  normalizeCredential,
   parseTokenInput,
   readLocalAccounts,
   successPayload,
@@ -41,6 +42,35 @@ test("jwtPayload / userIdOf / tokenExpiresAt", () => {
 test("localUserDirName 用 sha256 前 32 位，稳定不变", () => {
   // 固定向量：sha256("musa-browser-v1\0" + uid) 的十六进制前 32 位。
   assert.equal(localUserDirName("10000000001"), "d350f2897c0198f104ddd64b014b4786")
+})
+
+test("normalizeCredential 客户端 token / 网页 localStorage 共用一套归一化", () => {
+  const client = normalizeCredential({
+    access_token: TOKEN,
+    refresh_token: "r1",
+    expires_at: 1826223278000,
+    credential_session: { loggedIn: true },
+  }, { source: "active", checkSession: true })
+  assert.equal(client.access, TOKEN)
+  assert.equal(client.refresh, "r1")
+  assert.equal(client.expires, 1826223278000)
+  assert.equal(client.accountId, "10000000001")
+  assert.equal(client.source, "active")
+
+  // 客户端登出标记只在 checkSession 时生效。
+  const loggedOut = { access_token: TOKEN, credential_session: { loggedIn: false } }
+  assert.equal(normalizeCredential(loggedOut, { source: "active", checkSession: true }), null)
+  assert.ok(normalizeCredential(loggedOut, { source: "browser", requireJwt: true }))
+
+  // 网页路径要求 JWT 形状；外部的 musa_uid 优先于 JWT 声明。
+  assert.equal(normalizeCredential({ access_token: "no-dot" }, { requireJwt: true }), null)
+  const page = normalizeCredential(JSON.stringify({ access_token: TOKEN }), {
+    source: "browser",
+    accountId: "hint-uid",
+    requireJwt: true,
+  })
+  assert.equal(page.uid, undefined)
+  assert.equal(page.accountId, "hint-uid")
 })
 
 test("readLocalAccounts 读 active-account → users/<hash>/auth-token.json", (t) => {
