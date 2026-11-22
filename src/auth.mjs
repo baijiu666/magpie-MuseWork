@@ -13,6 +13,7 @@ import path from "node:path"
 
 import { BASE, PATHS } from "./constants.mjs"
 import { httpError, upstreamError } from "./errors.mjs"
+import { readJsonFile } from "./files.mjs"
 import { authHeaders, cookieValue, jsonHeaders, requestJson, unwrap } from "./http.mjs"
 import { localAppHome, localUserDirName } from "./device.mjs"
 
@@ -44,17 +45,6 @@ export function tokenExpiresAt(token) {
   return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0
 }
 
-function readJson(file) {
-  try {
-    const text = fs.readFileSync(file, "utf8")
-    if (!text.trim()) return null
-    const value = JSON.parse(text)
-    return value && typeof value === "object" ? value : null
-  } catch {
-    return null
-  }
-}
-
 function normalizeTokenFile(value, source) {
   if (!value) return null
   const access = typeof value.access_token === "string" ? value.access_token.trim() : ""
@@ -79,7 +69,7 @@ function normalizeTokenFile(value, source) {
  */
 export function readLocalAccounts(env = process.env) {
   const home = localAppHome(env)
-  const active = readJson(path.join(home, "active-account.json"))
+  const active = readJsonFile(path.join(home, "active-account.json"))
   const scope = typeof active?.localScopeId === "string" && active.localScopeId.trim()
     ? active.localScopeId.trim()
     : typeof active?.accountId === "string" && active.accountId.trim()
@@ -88,9 +78,15 @@ export function readLocalAccounts(env = process.env) {
 
   const out = []
   const seen = new Set()
+  // 同一个 auth-token.json 可能既在 active 路径又被 users/* 扫到：只读一次。
+  const files = new Map()
+  const readFileOnce = (file) => {
+    if (!files.has(file)) files.set(file, readJsonFile(file))
+    return files.get(file)
+  }
   const push = (cred) => {
     if (!cred) return
-    const key = userIdOf(cred.access) || cred.access.slice(-24)
+    const key = cred.accountId || cred.access.slice(-24)
     if (seen.has(key)) return
     seen.add(key)
     out.push(cred)
@@ -98,9 +94,9 @@ export function readLocalAccounts(env = process.env) {
 
   if (scope) {
     const dir = localUserDirName(scope)
-    if (dir) push(normalizeTokenFile(readJson(path.join(home, "users", dir, "auth-token.json")), "active"))
+    if (dir) push(normalizeTokenFile(readFileOnce(path.join(home, "users", dir, "auth-token.json")), "active"))
   }
-  push(normalizeTokenFile(readJson(path.join(home, "auth-token.json")), "legacy"))
+  push(normalizeTokenFile(readFileOnce(path.join(home, "auth-token.json")), "legacy"))
 
   // 其余账号：users/* 按 auth-token.json 的 mtime 从新到旧。
   try {
@@ -112,16 +108,11 @@ export function readLocalAccounts(env = process.env) {
       try { mtime = fs.statSync(file).mtimeMs } catch {}
       return { file, mtime }
     }).sort((a, b) => b.mtime - a.mtime)
-    for (const { file } of ranked) push(normalizeTokenFile(readJson(file), "users"))
+    for (const { file } of ranked) push(normalizeTokenFile(readFileOnce(file), "users"))
   } catch {
     // 没有客户端数据目录：走浏览器 / token 登录
   }
   return out
-}
-
-/** 单个账号的便捷入口（第一个，通常是 active-account）。 */
-export function readLocalAccount(env = process.env) {
-  return readLocalAccounts(env)[0] || null
 }
 
 /** 解析用户粘贴的凭据：裸 access_token、Bearer 头、或 auth-token.json 全文。 */

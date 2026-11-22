@@ -9,7 +9,6 @@ import {
   jwtPayload,
   maskPhone,
   parseTokenInput,
-  readLocalAccount,
   readLocalAccounts,
   successPayload,
   tokenExpiresAt,
@@ -25,8 +24,10 @@ function jwt(payload) {
 
 const TOKEN = jwt({ user_id: "10000000001", exp: 1826223278, iat: 1794687278 })
 
-function tempHome() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "musework-auth-"))
+function tempHome(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "musework-auth-"))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  return home
 }
 
 test("jwtPayload / userIdOf / tokenExpiresAt", () => {
@@ -42,8 +43,8 @@ test("localUserDirName 用 sha256 前 32 位，稳定不变", () => {
   assert.equal(localUserDirName("10000000001"), "d350f2897c0198f104ddd64b014b4786")
 })
 
-test("readLocalAccount 读 active-account → users/<hash>/auth-token.json", () => {
-  const home = tempHome()
+test("readLocalAccounts 读 active-account → users/<hash>/auth-token.json", (t) => {
+  const home = tempHome(t)
   fs.writeFileSync(path.join(home, "active-account.json"), JSON.stringify({
     accountId: "10000000001",
     localScopeId: "10000000001",
@@ -58,36 +59,36 @@ test("readLocalAccount 读 active-account → users/<hash>/auth-token.json", () 
     credential_session: { version: 1, loggedIn: true },
   }))
 
-  const cred = readLocalAccount({ MAGPIE_MUSEWORK_HOME: home })
+  const cred = readLocalAccounts({ MAGPIE_MUSEWORK_HOME: home })[0]
   assert.equal(cred.access, TOKEN)
   assert.equal(cred.refresh, "refresh-1")
   assert.equal(cred.accountId, "10000000001")
 })
 
-test("readLocalAccount 忽略 loggedIn:false 的登出状态", () => {
-  const home = tempHome()
+test("readLocalAccounts 忽略 loggedIn:false 的登出状态", (t) => {
+  const home = tempHome(t)
   fs.writeFileSync(path.join(home, "active-account.json"), JSON.stringify({ accountId: "u", localScopeId: "u" }))
   const dir = path.join(home, "users", localUserDirName("u"))
   fs.mkdirSync(dir, { recursive: true })
   fs.writeFileSync(path.join(dir, "auth-token.json"), JSON.stringify({
     credential_session: { version: 1, loggedIn: false },
   }))
-  assert.equal(readLocalAccount({ MAGPIE_MUSEWORK_HOME: home }), null)
+  assert.deepEqual(readLocalAccounts({ MAGPIE_MUSEWORK_HOME: home }), [])
 })
 
-test("readLocalAccount 兼容根目录旧布局", () => {
-  const home = tempHome()
+test("readLocalAccounts 兼容根目录旧布局", (t) => {
+  const home = tempHome(t)
   fs.writeFileSync(path.join(home, "auth-token.json"), JSON.stringify({
     access_token: TOKEN,
     refresh_token: "legacy",
   }))
-  const cred = readLocalAccount({ MAGPIE_MUSEWORK_HOME: home })
+  const cred = readLocalAccounts({ MAGPIE_MUSEWORK_HOME: home })[0]
   assert.equal(cred.access, TOKEN)
   assert.equal(cred.refresh, "legacy")
 })
 
-test("readLocalAccounts 返回全部账号，active 优先且不重复", () => {
-  const home = tempHome()
+test("readLocalAccounts 返回全部账号，active 优先且不重复", (t) => {
+  const home = tempHome(t)
   const other = jwt({ user_id: "10000000002", exp: 1826223278 })
   fs.writeFileSync(path.join(home, "active-account.json"), JSON.stringify({
     accountId: "10000000001",

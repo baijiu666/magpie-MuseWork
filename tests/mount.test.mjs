@@ -6,6 +6,9 @@ import test from "node:test"
 
 // 设备身份文件写到临时目录，别碰真实的 ~/.config/magpie
 process.env.MAGPIE_CONFIG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "musework-mount-"))
+process.on("exit", () => {
+  try { fs.rmSync(process.env.MAGPIE_CONFIG_DIR, { recursive: true, force: true }) } catch {}
+})
 
 const { MuseWorkAuthPlugin, _internal } = await import("../index.mjs")
 const { clearAgentCache } = await import("../src/catalog.mjs")
@@ -156,17 +159,6 @@ test("config 钩子声明 provider 与静态模型表", async () => {
   assert.equal(cfg.provider.musework.npm, "@ai-sdk/openai-compatible")
   assert.equal(cfg.provider.musework.api, "https://museai.im/api/v1")
   assert.equal(Object.keys(cfg.provider.musework.models).length, 5)
-})
-
-test("chat.headers 只给本 provider 的请求加头", async () => {
-  const plugin = await MuseWorkAuthPlugin({}, {})
-  const mine = { headers: {} }
-  await plugin["chat.headers"]({ model: { providerID: "musework" }, sessionID: "sess-1" }, mine)
-  assert.equal(mine.headers["x-magpie-session-id"], "sess-1")
-
-  const other = { headers: {} }
-  await plugin["chat.headers"]({ model: { providerID: "other" }, sessionID: "sess-1" }, other)
-  assert.deepEqual(other.headers, {})
 })
 
 test("loader GET /models 返回 OpenAI 列表", async () => {
@@ -349,8 +341,10 @@ test("粘贴 Access Token 登录 → success", async () => {
 
 test("本机客户端导入在没登录时给出可操作错误", async (t) => {
   const previous = process.env.MAGPIE_MUSEWORK_HOME
-  process.env.MAGPIE_MUSEWORK_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "musework-empty-"))
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "musework-empty-"))
+  process.env.MAGPIE_MUSEWORK_HOME = home
   t.after(() => {
+    try { fs.rmSync(home, { recursive: true, force: true }) } catch {}
     if (previous === undefined) delete process.env.MAGPIE_MUSEWORK_HOME
     else process.env.MAGPIE_MUSEWORK_HOME = previous
   })
@@ -367,6 +361,7 @@ test("本机有多个账号时逐个导入，导入完给出提示", async (t) =
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "musework-multi-"))
   process.env.MAGPIE_MUSEWORK_HOME = home
   t.after(() => {
+    try { fs.rmSync(home, { recursive: true, force: true }) } catch {}
     if (previous === undefined) delete process.env.MAGPIE_MUSEWORK_HOME
     else process.env.MAGPIE_MUSEWORK_HOME = previous
   })

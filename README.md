@@ -36,7 +36,6 @@ magpie plugin login musework
 | `auth.usage` | 积分余额 + 套餐（`credits/balance` + `subscription`） |
 | `auth.checkin` | 每日奖励领取（`daily-rewards/status` + `daily-rewards/claim`，D1 50 → D5+ 300） |
 | `provider.models` | 实时目录 `GET /api/v1/sessions/models` |
-| `chat.headers` | `x-magpie-session-id`（诊断用） |
 
 ## 协议（10.0.3 实测）
 
@@ -86,6 +85,15 @@ magpie plugin login musework
 | `~/.config/magpie/musework-device.json` | 插件自己的 `X-Device-ID`（首次生成） |
 | `~/.config/magpie/plugin-auth.json` | magpie 保存的登录态（含 refresh_token） |
 | `~/.musa/` | MuseWork 桌面端数据目录（只读，用于「本机导入」） |
+
+## 环境变量
+
+| 变量 | 用途 |
+|---|---|
+| `MAGPIE_MUSEWORK_BROWSER` | 指定浏览器 exe（浏览器登录找不到时） |
+| `MAGPIE_MUSEWORK_HOME` | 覆盖本机 MuseWork 数据目录（默认 `~/.musa`；便携版/测试用） |
+| `MAGPIE_MUSEWORK_TOKEN_FILE` | 探针 / 指纹脚本读取 access_token 的文件 |
+| `MAGPIE_CONFIG_DIR` | 覆盖插件配置目录（默认 `~/.config/magpie`） |
 
 ## 开发
 

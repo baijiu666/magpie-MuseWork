@@ -20,6 +20,7 @@ import { fetchBalance, fetchSubscription } from "./catalog.mjs"
 
 const USAGE_TTL = 60_000
 const cache = new Map()
+const pending = new Map()
 
 function number(value) {
   const n = Number(value)
@@ -46,53 +47,78 @@ function nextBeijingMidnight(now = Date.now()) {
 export async function computeUsage({ fetchImpl, token, device, signal, accountId = "", onSubscription } = {}) {
   const key = String(accountId || token || "").slice(-64)
   const hit = cache.get(key)
-  if (hit && Date.now() - hit.at < USAGE_TTL) return hit.value
-
-  const [balance, subscription] = await Promise.all([
-    fetchBalance(fetchImpl, { token, device, signal }),
-    fetchSubscription(fetchImpl, { token, device, signal }).catch(() => null),
-  ])
-  if (subscription && typeof onSubscription === "function") onSubscription(subscription)
-
-  const total = balance.reduce((sum, item) => sum + number(item.total_credits), 0)
-  const remaining = balance.reduce((sum, item) => sum + number(item.remaining_credits), 0)
-  const used = Math.max(0, total - remaining)
-  const hasDaily = balance.some((item) => String(item.credit_type) === "daily")
-
-  const windows = []
-  if (total > 0) {
-    windows.push({
-      name: "积分",
-      // used 是路由排序输入：必须给有限数字；超额时允许 >100。
-      used: (used / total) * 100,
-      amount: used,
-      limit: total,
-      unit: "积分",
-      display: `${format(remaining)} / ${format(total)} 积分`,
-      ...(hasDaily ? { resetsAt: nextBeijingMidnight() } : {}),
-    })
-  } else {
-    // 上限拿不到（没有 total）：只展示剩余，标 aside 不参与路由。
-    windows.push({
-      name: "积分",
-      used: 0,
-      aside: true,
-      unit: "积分",
-      display: `${format(remaining)} 积分`,
-    })
+  if (hit && Date.now() - hit.at < USAGE_TTL) {
+    // 命中缓存也要把套餐并发上限交给调用方，否则新插件实例 60s 内闸门还是默认 1。
+    if (hit.subscription && typeof onSubscription === "function") onSubscription(hit.subscription)
+    return hit.value
   }
+  // single-flight：并发请求共用一次 balance+subscription。
+  const inflight = pending.get(key)
+  if (inflight) return inflight
 
-  const value = {
-    ...(accountId ? { user: String(accountId) } : {}),
-    ...(subscription?.plan ? { plan: subscription.plan } : {}),
-    windows,
-  }
-  cache.set(key, { at: Date.now(), value })
-  return value
+  const task = (async () => {
+    const [balance, subscription] = await Promise.all([
+      fetchBalance(fetchImpl, { token, device, signal }),
+      fetchSubscription(fetchImpl, { token, device, signal }).catch(() => null),
+    ])
+    if (subscription && typeof onSubscription === "function") onSubscription(subscription)
+
+    const total = balance.reduce((sum, item) => sum + number(item.total_credits), 0)
+    const remaining = balance.reduce((sum, item) => sum + number(item.remaining_credits), 0)
+    const used = Math.max(0, total - remaining)
+    const hasDaily = balance.some((item) => String(item.credit_type) === "daily")
+
+    const windows = []
+    if (total > 0) {
+      windows.push({
+        name: "积分",
+        // used 是路由排序输入：必须给有限数字；超额时允许 >100。
+        used: (used / total) * 100,
+        amount: used,
+        limit: total,
+        unit: "积分",
+        display: `${format(remaining)} / ${format(total)} 积分`,
+        ...(hasDaily ? { resetsAt: nextBeijingMidnight() } : {}),
+      })
+    } else {
+      // 上限拿不到（没有 total）：只展示剩余，标 aside 不参与路由。
+      windows.push({
+        name: "积分",
+        used: 0,
+        aside: true,
+        unit: "积分",
+        display: `${format(remaining)} 积分`,
+      })
+    }
+
+    const value = {
+      ...(accountId ? { user: String(accountId) } : {}),
+      ...(subscription?.plan ? { plan: subscription.plan } : {}),
+      windows,
+    }
+    cache.set(key, { at: Date.now(), value, subscription })
+    if (cache.size > 64) cache.delete(cache.keys().next().value)
+    return value
+  })().finally(() => pending.delete(key))
+  pending.set(key, task)
+  return task
 }
 
-export function clearUsageCache() {
-  cache.clear()
+export function clearUsageCache(accountKey = "") {
+  if (accountKey) cache.delete(String(accountKey).slice(-64))
+  else cache.clear()
+}
+
+/** status / claim 共用的每日奖励字段。 */
+function rewardOf(data) {
+  return {
+    claimedToday: data.claimed_today === true,
+    claimable: data.claimable !== false,
+    continuousDays: number(data.continuous_days),
+    monthlyClaimed: number(data.monthly_claimed),
+    alreadyClaimed: data.already_claimed === true,
+    grantedCredits: number(data.granted_credits),
+  }
 }
 
 /** 每日奖励状态：GET /api/v1/daily-rewards/status */
@@ -109,17 +135,7 @@ export async function fetchDailyRewardStatus(fetchImpl, { token, device, signal 
   if (!data || typeof data !== "object") {
     throw upstreamError("MuseWork 每日奖励响应为空", 502, { internal: true })
   }
-  return {
-    claimedToday: data.claimed_today === true,
-    claimable: data.claimable !== false,
-    continuousDays: number(data.continuous_days),
-    todayReward: number(data.today_reward),
-    monthlyClaimed: number(data.monthly_claimed),
-    nextClaimAt: number(data.next_claim_at),
-    rewardSteps: Array.isArray(data.reward_steps)
-      ? data.reward_steps.map((item) => number(item)).filter((item) => item > 0)
-      : [],
-  }
+  return rewardOf(data)
 }
 
 /** 领取每日奖励：POST /api/v1/daily-rewards/claim */
@@ -137,13 +153,5 @@ export async function claimDailyReward(fetchImpl, { token, device, signal } = {}
   if (!data || typeof data !== "object") {
     throw upstreamError("MuseWork 每日奖励领取响应为空", 502, { internal: true })
   }
-  return {
-    claimedToday: data.claimed_today === true,
-    alreadyClaimed: data.already_claimed === true,
-    grantedCredits: number(data.granted_credits),
-    continuousDays: number(data.continuous_days),
-    monthlyClaimed: number(data.monthly_claimed),
-    todayReward: number(data.today_reward),
-    nextClaimAt: number(data.next_claim_at),
-  }
+  return rewardOf(data)
 }

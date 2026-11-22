@@ -26,7 +26,7 @@ magpie 宿主
 | 读取 | 文件 | 用途 | 代码 |
 |---|---|---|---|
 | 设备身份 | `~/.config/magpie/musework-device.json` | 生成/复用 `X-Device-ID` | `src/device.mjs` |
-| 当前账号 | `~/.musa/active-account.json` | 取 `localScopeId` / `accountId` | `src/auth.mjs` `readLocalAccount` |
+| 当前账号 | `~/.musa/active-account.json` | 取 `localScopeId` / `accountId` | `src/auth.mjs` `readLocalAccounts` |
 | 登录态 | `~/.musa/users/<sha256("musa-browser-v1\0"+uid)>/auth-token.json` | `access_token` / `refresh_token` / `expires_at` | 同上 |
 | 旧布局兜底 | `~/.musa/auth-token.json`、`~/.musa/users/*/auth-token.json` | 同上 | 同上 |
 
@@ -275,7 +275,6 @@ Content-Type: application/json
 | `POST /v1/chat/completions` | `loader.fetch` | 只实现这个和 `/models`，其它 501 |
 | `GET /v1/magpie/quotas` | `auth.usage()` | 积分窗口 |
 | 每日调度 | `auth.checkin()` | 北京时间每账号每天一次 |
-| 每请求 | `"chat.headers"` | 加 `x-magpie-session-id`（诊断用） |
 
 ## 9. 重试 / 并发链路
 

@@ -33,7 +33,7 @@ test("errorCode / chatErrorStatus 的关键分支", () => {
   assert.equal(errorCode({ status: 409 }), "concurrency_conflict")
   assert.equal(errorCode({ internal: true }), "internal_error")
   assert.equal(errorCode({ idle: true }), "upstream_timeout")
-  assert.equal(chatErrorStatus({ status: 403 }), 401)
+  assert.equal(chatErrorStatus({ status: 403 }), 403)
   assert.equal(chatErrorStatus({ status: 404 }), 404)
   assert.equal(chatErrorStatus({ status: 504 }), 504)
   assert.equal(chatErrorStatus({ status: 0 }), 502)

@@ -8,16 +8,28 @@
 // 再配合身份问答 / 知识截止 / 行为探针，可以判断「GPT-6 Astra」是不是真的。
 
 import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 
 import { MuseWorkAuthPlugin } from "../index.mjs"
+import { BASE, PATHS } from "../src/constants.mjs"
 import { buildContent, createSession, deleteSession, requestChat, timezoneOf } from "../src/chat.mjs"
 import { resolveAgentChannel } from "../src/catalog.mjs"
 import { loadDevice } from "../src/device.mjs"
+import { authHeaders } from "../src/http.mjs"
 
 const tokenFile = String(process.env.MAGPIE_MUSEWORK_TOKEN_FILE || "").trim()
 if (!tokenFile) {
   console.error("需要 MAGPIE_MUSEWORK_TOKEN_FILE 指向 access_token 文件")
   process.exit(1)
+}
+// 指纹脚本只做取证：设备身份写临时目录，跑完删掉。
+if (!process.env.MAGPIE_CONFIG_DIR?.trim()) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-fingerprint-"))
+  process.env.MAGPIE_CONFIG_DIR = dir
+  process.on("exit", () => {
+    try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+  })
 }
 const token = fs.readFileSync(tokenFile, "utf8").trim()
 const device = loadDevice()
@@ -146,9 +158,11 @@ for (const model of targets) {
 
 console.log("\n" + "=".repeat(70))
 console.log("④ 积分账本里的资源摘要（最近 5 条）")
-const ledger = await fetch("https://museai.im/api/v1/credits/ledger?page=1&page_size=5", {
-  headers: { Authorization: `Bearer ${auth.access}`, "X-Device-ID": device.id, "X-Device-Type": "desktop" },
-}).then((response) => response.json())
+const ledgerResponse = await fetch(new URL(`${PATHS.ledger}?page=1&page_size=5`, BASE), {
+  headers: authHeaders(auth.access, device),
+})
+if (!ledgerResponse.ok) throw new Error(`积分账本 HTTP ${ledgerResponse.status}`)
+const ledger = await ledgerResponse.json()
 for (const item of ledger?.data?.items || []) {
   console.log(`  ${String(item.resource_summary || "").padEnd(48)} ${item.title || ""}`)
   for (const detail of item.resource_details || []) console.log(`      → ${detail.type}: ${detail.model} ×${detail.count}`)

@@ -31,31 +31,23 @@ function visionOf(raw) {
   return raw?.supports_images === true
 }
 
-/** 静态兜底表（config 钩子用；未登录也要有内容）。 */
+/** 静态兜底表（config 钩子用；未登录也要有内容）。和实时目录共用 modelEntry 形状。 */
 export function staticModels() {
   return Object.fromEntries(FALLBACK_MODELS.map((model) => {
-    const vision = model.vision === true
-    const variants = variantsOf(model.efforts)
-    return [model.id, {
+    const entry = modelEntry({
+      key: model.id,
       name: model.name,
-      ...(Number.isFinite(model.rate) ? { rate: model.rate } : {}),
-      tool_call: false,
-      attachment: vision,
-      ...(model.efforts.length ? { reasoning: true, variants } : {}),
-      capabilities: {
-        temperature: false,
-        reasoning: model.efforts.length > 0,
-        attachment: vision,
-        toolcall: false,
-        input: { text: true, image: vision, audio: false, video: false, pdf: false },
-        output: { text: true, image: false, audio: false, video: false, pdf: false },
-      },
-    }]
+      description: model.description,
+      credit_usage_rate: model.rate,
+      supports_images: model.vision === true,
+      reasoning_efforts: model.efforts,
+    })
+    return [model.id, entry]
   }))
 }
 
 /** provider.models 返回的单条模型。 */
-export function modelEntry(raw, providerId = PROVIDER) {
+export function modelEntry(raw) {
   const id = String(raw?.key ?? raw?.id ?? "").trim()
   if (!id) return null
   const efforts = effortsOf(raw)
@@ -64,7 +56,7 @@ export function modelEntry(raw, providerId = PROVIDER) {
   const variants = variantsOf(efforts)
   return {
     id,
-    providerID: providerId,
+    providerID: PROVIDER,
     name: String(raw?.name ?? "").trim() || id,
     ...(String(raw?.description ?? "").trim() ? { description: String(raw.description).trim() } : {}),
     ...(Number.isFinite(rate) ? { rate } : {}),
@@ -75,6 +67,10 @@ export function modelEntry(raw, providerId = PROVIDER) {
     headers: {},
     options: {},
     limit: {},
+    // config 钩子的静态模型走顶层 tool_call/attachment/reasoning；provider.models 走 capabilities。
+    tool_call: false,
+    attachment: vision,
+    reasoning: efforts.length > 0,
     capabilities: {
       temperature: false,
       reasoning: efforts.length > 0,
@@ -127,19 +123,15 @@ export async function fetchCatalog(fetchImpl, { token, device, locale, signal } 
   const picked = usable.length ? usable : raw
   const models = modelMapOf(picked)
   if (Object.keys(models).length === 0) throw upstreamError("MuseWork 模型目录为空", 502, { internal: true })
-  return {
-    models,
-    defaultBasic: typeof data?.default_basic === "string" ? data.default_basic : "",
-    defaultAdvanced: typeof data?.default_advanced === "string" ? data.default_advanced : "",
-  }
+  return { models }
 }
 
-/** OpenAI /v1/models 的形状（chat.headers / 宿主探测用）。 */
-export function modelsResponse(entries = staticModels()) {
+/** OpenAI /v1/models 的形状（宿主探测用）。 */
+export function modelsResponse(entries) {
   return new Response(JSON.stringify({
     object: "list",
-    data: Object.values(entries).map((model) => ({
-      id: model.id,
+    data: Object.entries(entries).map(([key, model]) => ({
+      id: model.id || key,
       object: "model",
       created: 0,
       owned_by: PROVIDER,
@@ -150,47 +142,50 @@ export function modelsResponse(entries = staticModels()) {
 
 /** 当前账号的 agent + channel（缓存 5 分钟）。 */
 const agentCache = new Map()
+const agentPending = new Map()
 const AGENT_TTL = 5 * 60_000
 
 export async function resolveAgentChannel(fetchImpl, { token, device, signal, cacheKey = "" } = {}) {
   const key = cacheKey || String(token || "").slice(-24)
   const hit = agentCache.get(key)
   if (hit && Date.now() - hit.at < AGENT_TTL) return hit.value
+  // single-flight：并发请求共用同一个 GET /agents，不再各打一次。
+  const pending = agentPending.get(key)
+  if (pending) return pending
 
-  const url = new URL(PATHS.agents, BASE)
-  url.searchParams.set("specialty", "all")
-  const { response, body } = await requestJson(fetchImpl, url.toString(), {
-    method: "GET",
-    headers: authHeaders(token, device),
-    signal,
-    timeoutMs: 20_000,
-    maxBytes: 4 * 1024 * 1024,
-  })
-  if (!response.ok) throw httpError(response.status, body)
-  const data = unwrap(body)
-  const agents = Array.isArray(data?.agents) ? data.agents : []
-  if (!agents.length) {
-    throw upstreamError("MuseWork 账号下没有可用的智能体（agent）", 502, { code: "upstream_error" })
-  }
-  const agent = agents.find((item) => item?.agent_status === "active") || agents[0]
-  const channel = (Array.isArray(agent?.channels) ? agent.channels : [])
-    .find((item) => item?.channel_type === "web" && item?.channel_id) || agent?.channels?.find((item) => item?.channel_id)
-  if (!channel?.channel_id) {
-    throw upstreamError("MuseWork 智能体没有可用的频道（channel）", 502, { internal: true })
-  }
-  const value = {
-    agentId: String(agent.agent_id || ""),
-    agentName: String(agent.name || ""),
-    channelId: String(channel.channel_id),
-  }
-  if (!value.agentId) throw upstreamError("MuseWork 智能体缺少 agent_id", 502, { internal: true })
-  agentCache.set(key, { at: Date.now(), value })
-  if (agentCache.size > 64) {
-    for (const [oldKey, item] of agentCache) {
-      if (Date.now() - item.at > AGENT_TTL) agentCache.delete(oldKey)
+  const task = (async () => {
+    const url = new URL(PATHS.agents, BASE)
+    url.searchParams.set("specialty", "all")
+    const { response, body } = await requestJson(fetchImpl, url.toString(), {
+      method: "GET",
+      headers: authHeaders(token, device),
+      signal,
+      timeoutMs: 20_000,
+      maxBytes: 4 * 1024 * 1024,
+    })
+    if (!response.ok) throw httpError(response.status, body)
+    const data = unwrap(body)
+    const agents = Array.isArray(data?.agents) ? data.agents : []
+    if (!agents.length) {
+      throw upstreamError("MuseWork 账号下没有可用的智能体（agent）", 502, { code: "upstream_error" })
     }
-  }
-  return value
+    const agent = agents.find((item) => item?.agent_status === "active") || agents[0]
+    const channel = (Array.isArray(agent?.channels) ? agent.channels : [])
+      .find((item) => item?.channel_type === "web" && item?.channel_id) || agent?.channels?.find((item) => item?.channel_id)
+    if (!channel?.channel_id) {
+      throw upstreamError("MuseWork 智能体没有可用的频道（channel）", 502, { internal: true })
+    }
+    const agentId = String(agent.agent_id || "")
+    if (!agentId) throw upstreamError("MuseWork 智能体缺少 agent_id", 502, { internal: true })
+    const value = { agentId, channelId: String(channel.channel_id) }
+    agentCache.set(key, { at: Date.now(), value })
+    if (agentCache.size > 64) agentCache.delete(agentCache.keys().next().value)
+    return value
+  })().finally(() => {
+    agentPending.delete(key)
+  })
+  agentPending.set(key, task)
+  return task
 }
 
 export function clearAgentCache() {

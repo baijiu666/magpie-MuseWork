@@ -10,7 +10,7 @@
 import { BASE, PATHS, REASONING_EFFORTS } from "./constants.mjs"
 import { chatErrorStatus, errorCode, httpError, upstreamError } from "./errors.mjs"
 import { authHeaders, jsonHeaders, requestJson, unwrap } from "./http.mjs"
-import { MuseTranslator, foldFrames } from "./translate.mjs"
+import { MuseTranslator } from "./translate.mjs"
 
 const LABELS = Object.freeze({
   system: "【系统提示】",
@@ -73,32 +73,61 @@ export function buildContent(messages) {
   for (const message of list) {
     const role = String(message.role ?? "user").toLowerCase()
     const label = onlyUser ? "" : (LABELS[role] ?? `【${role}】`)
-    const textChunks = []
-    const images = []
+    const pieces = []
+    let buffer = ""
+    const flush = () => {
+      const text = buffer.trim()
+      buffer = ""
+      if (text) pieces.push({ type: "text", text })
+    }
+    const addImage = (url) => {
+      if (!url) return
+      flush()
+      pieces.push({ type: "image", url })
+    }
     const content = message.content
 
     if (typeof content === "string") {
-      textChunks.push(content)
+      buffer = content
     } else if (Array.isArray(content)) {
       for (const part of content) {
         if (!part || typeof part !== "object") continue
-        if (part.type === "text" && typeof part.text === "string") textChunks.push(part.text)
-        else if (part.type === "image_url") {
-          const url = typeof part.image_url === "string" ? part.image_url : textOf(part.image_url?.url)
-          if (url) images.push(url)
+        if (part.type === "text" && typeof part.text === "string") {
+          buffer += `${buffer ? "\n" : ""}${part.text}`
+        } else if (part.type === "image_url") {
+          addImage(typeof part.image_url === "string" ? part.image_url : textOf(part.image_url?.url))
         } else if (part.type === "input_image" && typeof part.image_url === "string") {
-          images.push(part.image_url)
+          addImage(part.image_url)
         } else if (part.type === "image" && typeof part.image === "string") {
-          images.push(part.image)
+          addImage(part.image)
         }
       }
     } else if (content && typeof content === "object" && typeof content.text === "string") {
-      textChunks.push(content.text)
+      buffer = content.text
+    }
+    flush()
+
+    // 回放上一轮 assistant 的工具调用（否则工具会话的历史只剩结果，模型不知道调了什么）。
+    if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
+      const calls = message.tool_calls.map((call) => {
+        const name = typeof call?.function?.name === "string" && call.function.name ? call.function.name : "tool"
+        const args = typeof call?.function?.arguments === "string" ? call.function.arguments : "{}"
+        return `调用 ${name}(${args})`
+      }).join("\n")
+      if (calls) pieces.push({ type: "text", text: calls })
     }
 
-    const text = textChunks.join("\n").trim()
-    if (text) pushText(label ? `${label}\n${text}` : text)
-    for (const url of images) pushImage(url)
+    // 按原始顺序落块：文本/图片交错时不再把图片统一挪到最后。
+    let labelled = false
+    for (const piece of pieces) {
+      if (piece.type === "image") {
+        pushImage(piece.url)
+        continue
+      }
+      const text = !labelled && label ? `${label}\n${piece.text}` : piece.text
+      labelled = true
+      pushText(text)
+    }
   }
 
   const total = blocks.reduce((sum, block) => sum + (block.type === "text" ? block.text.length : 256), 0)
@@ -122,13 +151,17 @@ export function reasoningEffortOf(body, fallback = "medium") {
   return REASONING_EFFORTS.includes(normalized) ? normalized : fallback
 }
 
+let cachedTimezone = null
+
 export function timezoneOf() {
+  if (cachedTimezone !== null) return cachedTimezone
   try {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
-    return typeof tz === "string" && tz && tz.length <= 64 && !/[\r\n]/u.test(tz) ? tz : ""
+    cachedTimezone = typeof tz === "string" && tz && tz.length <= 64 && !/[\r\n]/u.test(tz) ? tz : ""
   } catch {
-    return ""
+    cachedTimezone = ""
   }
+  return cachedTimezone
 }
 
 /** POST /api/v1/sessions */
@@ -157,13 +190,14 @@ export async function createSession(fetchImpl, { token, device, agentId, channel
   }
 }
 
-/** 尽力删除会话（可等待；失败吞掉，不影响结果）。 */
+/** 尽力删除会话（可等待；失败吞掉，不影响结果）。5 秒超时，避免卡住闸门。 */
 export async function deleteSession(fetchImpl, { token, device, sessionId } = {}) {
   if (!sessionId) return
   try {
-    await fetchImpl(`${BASE}${PATHS.sessions}/${encodeURIComponent(sessionId)}/delete`, {
+    await requestJson(fetchImpl, `${BASE}${PATHS.sessions}/${encodeURIComponent(sessionId)}/delete`, {
       method: "POST",
       headers: authHeaders(token, device),
+      timeoutMs: 5_000,
     })
   } catch {
     // 删不掉不影响本轮结果
@@ -172,11 +206,11 @@ export async function deleteSession(fetchImpl, { token, device, sessionId } = {}
 
 /** 并发会话上限：上游回 CONCURRENT_SESSION_LIMIT_EXCEEDED（HTTP 200 + SSE error 帧）。 */
 export function isConcurrencyLimit(error) {
+  const code = String(error?.upstreamCode || error?.code || "").toUpperCase()
+  if (code) return /CONCURRENT/.test(code)
   const status = Number(error?.status) || 0
-  if (status === 409) return true
-  return /CONCURRENT_SESSION|CONCURRENT_LIMIT|CONCURRENT/i.test(
-    String(error?.upstreamCode || error?.code || error?.message || ""),
-  )
+  if (status === 409) return true // 没有业务码的 409：保守按并发处理
+  return /CONCURRENT/.test(String(error?.message || ""))
 }
 
 function sleep(ms, signal) {
@@ -200,26 +234,57 @@ function sleep(ms, signal) {
 
 const MAX_ATTEMPTS = 3
 
-/** POST /api/v1/chat/completions（返回原始 Response） */
-export async function requestChat(fetchImpl, { token, device, payload, signal } = {}) {
-  const response = await fetchImpl(`${BASE}${PATHS.chat}`, {
-    method: "POST",
-    headers: {
-      ...authHeaders(token, device),
-      "Content-Type": "application/json",
-      Accept: "text/event-stream",
-    },
-    body: JSON.stringify(payload),
-    signal,
-  })
-  if (!response.ok) {
-    const text = await response.text().catch(() => "")
-    let parsed = null
-    try { parsed = text ? JSON.parse(text) : null } catch { parsed = null }
-    throw httpError(response.status, parsed ?? text)
+/**
+ * 读一条 SSE 流并喂给 translator。
+ * onError 返回 true 表示“可以重试”，pump 会停止；否则异常继续上抛。
+ */
+async function pumpStream({ reader, translator, onFrames, onError }) {
+  const decoder = new TextDecoder()
+  while (!translator.done) {
+    const { done, value } = await reader.read()
+    if (done) {
+      onFrames(translator.push(decoder.decode()))
+      onFrames(translator.finish())
+      break
+    }
+    try {
+      onFrames(translator.push(decoder.decode(value, { stream: true })))
+    } catch (error) {
+      if (onError?.(error)) break
+      throw error
+    }
   }
-  if (!response.body) throw upstreamError("MuseWork 上游没有返回响应体", 503)
-  return response
+}
+
+/** POST /api/v1/chat/completions（返回原始 Response）；连接超时 30s，正文流不设总超时。 */
+export async function requestChat(fetchImpl, { token, device, payload, signal } = {}) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new Error("连接超时")), 30_000)
+  timer.unref?.()
+  const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+  try {
+    const response = await fetchImpl(`${BASE}${PATHS.chat}`, {
+      method: "POST",
+      headers: {
+        ...authHeaders(token, device),
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify(payload),
+      signal: combined,
+    })
+    if (!response.ok) {
+      const text = await response.text().catch(() => "")
+      let parsed = null
+      try { parsed = text ? JSON.parse(text) : null } catch { parsed = null }
+      throw httpError(response.status, parsed ?? text)
+    }
+    if (!response.body) throw upstreamError("MuseWork 上游没有返回响应体", 503)
+    return response
+  } finally {
+    // 头已经回来就撤掉连接计时器；正文可以流很久。
+    clearTimeout(timer)
+  }
 }
 
 /**
@@ -288,25 +353,16 @@ export async function museChat({
       for (let attempt = 1; ; attempt += 1) {
         try {
           const { session, response } = await openTurn()
-          const translator = new MuseTranslator(modelKey)
+          // collect 模式：不序列化 SSE 帧，直接累积成 chat.completion。
+          const translator = new MuseTranslator(modelKey, { collect: true })
           const reader = response.body.getReader()
-          const decoder = new TextDecoder()
-          const frames = []
           try {
-            while (!translator.done) {
-              const { done, value } = await reader.read()
-              if (done) {
-                frames.push(...translator.push(decoder.decode()))
-                break
-              }
-              frames.push(...translator.push(decoder.decode(value, { stream: true })))
-            }
-            frames.push(...translator.finish())
+            await pumpStream({ reader, translator, onFrames: () => {} })
           } finally {
             try { await reader.cancel() } catch {}
             await deleteSession(fetchImpl, { token, device, sessionId: session.sessionId })
           }
-          return new Response(JSON.stringify(foldFrames(frames, modelKey)), {
+          return new Response(JSON.stringify(translator.toCompletion(modelKey)), {
             status: 200,
             headers: { "Content-Type": "application/json; charset=utf-8" },
           })
@@ -331,7 +387,6 @@ export async function museChat({
   const turnSignal = () => (signal ? AbortSignal.any([signal, turnController.signal]) : turnController.signal)
   let cancelled = false
   let activeReader = null
-  let activeSessionId = ""
 
   const openTurnWithRetry = async (attempt = 1, activeSignal = turnSignal()) => {
     try {
@@ -374,32 +429,24 @@ export async function museChat({
           const translator = new MuseTranslator(modelKey)
           const reader = current.response.body.getReader()
           activeReader = reader
-          activeSessionId = current.session.sessionId
-          const decoder = new TextDecoder()
           try {
-            while (!translator.done) {
-              const { done, value } = await reader.read()
-              if (done) {
-                emit(translator.push(decoder.decode()))
-                emit(translator.finish())
-                break
-              }
-              try {
-                emit(translator.push(decoder.decode(value, { stream: true })))
-              } catch (error) {
+            await pumpStream({
+              reader,
+              translator,
+              onFrames: emit,
+              onError: (error) => {
                 // 还没往外发过任何帧 → 可以安全重试；已经发过正文就如实报错。
                 if (isConcurrencyLimit(error) && !translator.started && attempt < MAX_ATTEMPTS && !turnSignal().aborted) {
                   retry = true
-                  break
+                  return true
                 }
-                throw error
-              }
-            }
+                return false
+              },
+            })
           } finally {
             activeReader = null
             try { await reader.cancel() } catch {}
             await deleteSession(fetchImpl, { token, device, sessionId: current.session.sessionId })
-            activeSessionId = ""
           }
 
           if (!retry) break
@@ -432,14 +479,10 @@ export async function museChat({
       }
     },
     cancel() {
-      // 客户端取消：先 abort 上游 fetch（停止计费），再删会话、释放闸门。
+      // 客户端取消：abort 上游 fetch + 取消 reader；会话由 start() 的 finally 统一删。
       cancelled = true
       try { activeReader?.cancel?.() } catch {}
       try { turnController.abort(new Error("客户端已取消")) } catch {}
-      if (activeSessionId) {
-        void deleteSession(fetchImpl, { token, device, sessionId: activeSessionId })
-        activeSessionId = ""
-      }
       close()
     },
   })

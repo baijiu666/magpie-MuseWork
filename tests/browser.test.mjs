@@ -34,9 +34,32 @@ test("MAGPIE_MUSEWORK_BROWSER 覆盖候选列表", () => {
   assert.equal(candidates[0], "/opt/custom/chrome")
 })
 
+test("findBrowser 常见路径优先，找不到再翻注册表（可注入）", () => {
+  const override = findBrowser(
+    "win32",
+    { MAGPIE_MUSEWORK_BROWSER: "C:\\custom\\chrome.exe" },
+    () => "",
+    (file) => file === "C:\\custom\\chrome.exe",
+  )
+  assert.equal(override, "C:\\custom\\chrome.exe")
+
+  const looked = []
+  const fromRegistry = findBrowser(
+    "win32",
+    { PROGRAMFILES: "C:\\PF" },
+    (exe) => {
+      looked.push(exe)
+      return exe === "QQBrowser.exe" ? "C:\\QQ\\QQBrowser.exe" : ""
+    },
+    () => false,
+  )
+  assert.equal(fromRegistry, "C:\\QQ\\QQBrowser.exe")
+  assert.ok(looked.includes("chrome.exe"))
+})
+
 test("findBrowser 返回字符串（找不到也不能抛）", () => {
-  const found = findBrowser()
-  assert.equal(typeof found, "string")
+  const found = findBrowser("linux", process.env, () => "", () => false)
+  assert.equal(found, "")
 })
 
 test("refreshTokenOf 只认 museai.im 的 refresh_token", () => {

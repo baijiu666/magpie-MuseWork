@@ -29,6 +29,8 @@ export const PATHS = Object.freeze({
   // 额度：GET /api/v1/credits/balance / GET /api/v1/subscription
   balance: "/api/v1/credits/balance",
   subscription: "/api/v1/subscription",
+  // 积分账本：GET /api/v1/credits/ledger?page=1&page_size=5（指纹脚本取证用）
+  ledger: "/api/v1/credits/ledger",
   // 每日奖励（签到）：GET /api/v1/daily-rewards/status / POST /api/v1/daily-rewards/claim
   dailyStatus: "/api/v1/daily-rewards/status",
   dailyClaim: "/api/v1/daily-rewards/claim",

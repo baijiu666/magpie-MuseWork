@@ -13,14 +13,12 @@ import {
   API_BASE,
   BASE,
   DEFAULT_MAX_CONCURRENCY,
-  FALLBACK_MODELS,
   ICON,
   PROVIDER,
   PROVIDER_NAME,
   SDK,
 } from "./src/constants.mjs"
 import {
-  accountNameOf,
   fetchSelf,
   parseTokenInput,
   readLocalAccounts,
@@ -58,6 +56,8 @@ import {
 
 const CATALOG_TTL = 10 * 60_000
 const DEFAULT_TTL_MS = 365 * 24 * 3600_000
+// 每个插件实例注册自己的缓存清理器（_internal.clearCaches 在模块作用域调用）。
+const cacheCleaners = new Set()
 
 function cacheKeyOf(auth) {
   return String(auth?.uid || auth?.accountId || auth?.access || "").slice(-64)
@@ -101,67 +101,71 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
     if (!limiter) {
       limiter = createLimiter(DEFAULT_MAX_CONCURRENCY)
       limiters.set(key, limiter)
+      if (limiters.size > 64) limiters.delete(limiters.keys().next().value)
     }
     return limiter
   }
+  cacheCleaners.add(() => {
+    catalogCache.clear()
+    limiters.clear()
+  })
 
   const syncTtl = (auth) => {
-    const meta = Number(auth?.metadata?.ttlMs)
-    if (Number.isFinite(meta) && meta > 0) { lastTtlMs = meta; return }
     const expires = Number(auth?.expires) || 0
     const remaining = expires - Date.now()
     if (remaining > 0) lastTtlMs = remaining
   }
 
-  const syncConcurrency = (auth) => {
-    const sessions = Number(auth?.metadata?.maxConcurrentSessions)
-    const tasks = Number(auth?.metadata?.maxConcurrentTasks)
-    // 会话闸门优先用 max_concurrent_sessions；套餐没给这个字段时退回 tasks，
-    // 否则付费账号会被默认值 1 误伤成完全串行。
-    const limit = Number.isInteger(sessions) && sessions > 0 ? sessions : tasks
-    if (Number.isInteger(limit) && limit > 0) {
-      limiterOf(auth).setLimit(Math.min(limit, 1000))
-      // 宿主只有一个 provider 级并发数：取各账号里的最大值，单账号仍由自己的闸门约束。
-      maxConcurrency = Math.max(maxConcurrency, Math.min(limit, 1000))
-    }
-  }
-
-  /** 用 token 换 magpie 登录态；token 过期但有 refresh 时自动续一次。 */
+  /** 用 token 换 magpie 登录态；已过期或 401 时用 refresh 续一次。 */
   async function completeLogin(cred, { signal } = {}) {
-    const current = {
+    let current = {
       access: String(cred?.access ?? "").trim(),
       refresh: String(cred?.refresh ?? "").trim(),
       expires: Number(cred?.expires) || 0,
       source: cred?.source || "",
     }
     if (!current.access) throw upstreamError("登录凭据为空", 400, { code: CODES.invalidRequest })
+    const renew = async () => {
+      const renewed = await refreshAccess(fetchImpl, current.refresh, device, { signal })
+      return { ...renewed, source: current.source || "refresh" }
+    }
+    if (current.refresh && current.expires > 0 && current.expires <= Date.now()) {
+      current = await renew()
+    }
     try {
       const profile = await fetchSelf(fetchImpl, current.access, device, { signal })
       return successPayload(profile, current)
     } catch (error) {
-      if (!isAuthFailure(error) || !current.refresh) throw error
-      const renewed = await refreshAccess(fetchImpl, current.refresh, device, { signal })
+      if (!isAuthFailure(error) || !current.refresh || current.source === "refresh") throw error
+      const renewed = await renew()
       const profile = await fetchSelf(fetchImpl, renewed.access, device, { signal })
-      return successPayload(profile, { ...renewed, source: current.source || "refresh" })
+      return successPayload(profile, renewed)
     }
   }
+
+  const catalogPending = new Map()
 
   async function loadCatalog(auth) {
     const key = cacheKeyOf(auth)
     const hit = catalogCache.get(key)
     if (hit && Date.now() - hit.at < CATALOG_TTL) return hit.models
-    try {
-      const { models } = await fetchCatalog(fetchImpl, { token: auth.access, device, locale: "zh-CN" })
-      catalogCache.set(key, { at: Date.now(), models })
-      if (catalogCache.size > 64) {
-        for (const [oldKey, item] of catalogCache) {
-          if (Date.now() - item.at > CATALOG_TTL) catalogCache.delete(oldKey)
-        }
+    // single-flight：并发的 /models 请求共用一次目录拉取。
+    const pending = catalogPending.get(key)
+    if (pending) return pending
+    const task = (async () => {
+      try {
+        const { models } = await fetchCatalog(fetchImpl, { token: auth.access, device, locale: "zh-CN" })
+        catalogCache.set(key, { at: Date.now(), models })
+        if (catalogCache.size > 64) catalogCache.delete(catalogCache.keys().next().value)
+        return models
+      } catch (error) {
+        // 鉴权失败不能被静态表吞掉，否则账号看起来正常、聊天时才失败。
+        if (isAuthFailure(error)) throw error
+        return hit?.models ?? staticModels()
       }
-      return models
-    } catch {
-      return hit?.models ?? staticModels()
-    }
+    })().finally(() => catalogPending.delete(key))
+    catalogPending.set(key, task)
+    return task
   }
 
   return {
@@ -208,13 +212,20 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
                     + "或改用「浏览器登录」/「粘贴 Access Token」。",
                   )
                 }
+                let lastError = null
                 for (const cred of locals) {
-                  const key = userIdOf(cred.access) || cred.access.slice(-24)
+                  const key = cred.accountId || userIdOf(cred.access) || cred.access.slice(-24)
                   if (importedLocalAccounts.has(key)) continue
-                  const result = await completeLogin(cred)
-                  importedLocalAccounts.add(key)
-                  return result
+                  try {
+                    const result = await completeLogin(cred)
+                    importedLocalAccounts.add(key)
+                    return result
+                  } catch (error) {
+                    // 单个账号失效（比如过期且没有 refresh）不能挡住后面的好账号。
+                    lastError = error
+                  }
                 }
+                if (lastError) throw lastError
                 throw new Error(`本机 ${locals.length} 个 MuseWork 账号都已导入`)
               })
             probe.catch(() => {})
@@ -257,6 +268,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
                   timeoutMs: 5 * 60_000,
                   signal: controller.signal,
                   fetchImpl,
+                  device,
                 })
               })
               .then((cred) => completeLogin(cred))
@@ -341,7 +353,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
         const auth = await getAuth()
         if (!auth?.access) return {}
         syncTtl(auth)
-        syncConcurrency(auth)
 
         return {
           baseURL: API_BASE,
@@ -354,7 +365,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
               return errorResponse("MuseWork 未登录：请重新登录", 401, CODES.signInRequired)
             }
             syncTtl(fresh)
-            syncConcurrency(fresh)
 
             const request = input instanceof Request ? input : null
             const url = typeof input === "string"
@@ -385,7 +395,11 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
 
             const signal = init?.signal ?? request?.signal
             const stream = body?.stream !== false
-            const modelKey = modelKeyOf(body?.model, FALLBACK_MODELS[0].id)
+            const requestedModel = String(body?.model ?? "").trim()
+            if (!requestedModel) {
+              return errorResponse("请求缺少 model 字段", 400, CODES.invalidRequest)
+            }
+            const modelKey = modelKeyOf(requestedModel)
             const reasoningEffort = reasoningEffortOf(body)
 
             let release = null
@@ -438,14 +452,17 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
             device,
             accountId: String(auth.uid || auth.accountId || ""),
             onSubscription: (subscription) => {
-              const sessions = subscription?.maxConcurrentSessions || subscription?.maxConcurrentTasks
-              if (sessions) limiterOf(auth).setLimit(Math.min(sessions, 1000))
-              if (subscription?.maxConcurrentTasks) {
-                maxConcurrency = Math.max(maxConcurrency, Math.min(subscription.maxConcurrentTasks, 1000))
+              const limit = subscription?.maxConcurrentSessions || subscription?.maxConcurrentTasks
+              if (limit) {
+                limiterOf(auth).setLimit(Math.min(limit, 1000))
+                maxConcurrency = Math.max(maxConcurrency, Math.min(limit, 1000))
               }
             },
           })
         } catch (error) {
+          if (error?.accountDisabled) {
+            return { error: "MuseWork 账号已被封禁/禁用", windows: [] }
+          }
           if (isAuthFailure(error)) {
             return { error: "MuseWork 登录已失效，请重新登录", windows: [], signIn: "expired" }
           }
@@ -472,7 +489,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
 
           const claimed = await claimDailyReward(fetchImpl, { token: auth.access, device })
           // 领取会改变余额；让额度卡片下一次立刻重新拉，而不是等 60s 缓存。
-          clearUsageCache()
+          clearUsageCache(String(auth.uid || auth.accountId || ""))
           if (claimed.alreadyClaimed || (claimed.claimedToday && claimed.grantedCredits === 0)) {
             return {
               outcome: "done",
@@ -490,6 +507,9 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
           }
           return { outcome: "failed", message: "领取请求已发送，但服务端没有返回 granted_credits" }
         } catch (error) {
+          if (error?.accountDisabled) {
+            return { outcome: "failed", message: "MuseWork 账号已被封禁/禁用" }
+          }
           if (isAuthFailure(error)) {
             return { outcome: "failed", message: "MuseWork 登录已失效，请重新登录" }
           }
@@ -504,19 +524,10 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
       async models(_fallback, { auth } = {}) {
         if (!auth?.access) return staticModels()
         syncTtl(auth)
-        syncConcurrency(auth)
         return loadCatalog(auth)
       },
     },
 
-    // ═══ ⑧ 每请求加会话头（诊断用；本轮不依赖它做会话复用）════════
-    "chat.headers": async (input, output) => {
-      if (input?.model?.providerID && input.model.providerID !== PROVIDER) return
-      const sessionId = String(input?.sessionID ?? "").trim()
-      if (!sessionId) return
-      output.headers ??= {}
-      output.headers["x-magpie-session-id"] = sessionId
-    },
   }
 }
 
@@ -525,20 +536,10 @@ export default MuseWorkAuthPlugin
 // 诊断口：脚本 / 测试可以复用这些内部件，但不会改变插件行为。
 export const _internal = Object.freeze({
   PROVIDER,
-  PROVIDER_NAME,
-  BASE,
-  API_BASE,
-  SDK,
-  ICON,
-  FALLBACK_MODELS,
   staticModels,
-  accountNameOf,
-  userIdOf,
-  cacheKeyOf,
   clearCaches: () => {
-    catalogCache.clear()
+    for (const clear of cacheCleaners) clear()
     clearAgentCache()
     clearUsageCache()
-    limiters.clear()
   },
 })

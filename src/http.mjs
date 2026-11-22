@@ -7,11 +7,11 @@
 
 import { ApiError, upstreamError } from "./errors.mjs"
 
-export const DEFAULT_TIMEOUT_MS = 30_000
-export const DEFAULT_MAX_BYTES = 8 * 1024 * 1024
+const DEFAULT_TIMEOUT_MS = 30_000
+const DEFAULT_MAX_BYTES = 8 * 1024 * 1024
 
 /** 设备头：X-Device-ID 必填时由调用方保证非空。 */
-export function deviceHeaders(device = {}) {
+function deviceHeaders(device = {}) {
   const headers = {}
   const id = String(device.id ?? "").trim()
   if (id) headers["X-Device-ID"] = id
@@ -87,15 +87,7 @@ export async function requestJson(fetchImpl, url, {
   const { signal: timed, cleanup } = withTimeout(signal, timeoutMs)
   try {
     const response = await fetchImpl(url, { method, headers, body, signal: timed, redirect })
-    const declared = Number(response.headers?.get?.("content-length"))
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      try { await response.body?.cancel?.() } catch {}
-      throw upstreamError(`MuseWork 响应超过 ${Math.round(maxBytes / 1024)} KiB 上限`, 502, { internal: true })
-    }
-    const raw = await response.text()
-    if (Buffer.byteLength(raw, "utf8") > maxBytes) {
-      throw upstreamError(`MuseWork 响应超过 ${Math.round(maxBytes / 1024)} KiB 上限`, 502, { internal: true })
-    }
+    const raw = await readLimitedText(response, maxBytes)
     let json = null
     if (raw) {
       try { json = JSON.parse(raw) } catch { json = null }
@@ -108,6 +100,34 @@ export async function requestJson(fetchImpl, url, {
     throw upstreamError(`MuseWork 网络请求失败：${reason}`, 504, { idle: true })
   } finally {
     cleanup()
+  }
+}
+
+/** 流式读响应体，超过 maxBytes 立即取消；不再先整份读进内存。 */
+async function readLimitedText(response, maxBytes) {
+  const limitText = `MuseWork 响应超过 ${Math.round(maxBytes / 1024)} KiB 上限`
+  const declared = Number(response.headers?.get?.("content-length"))
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    try { await response.body?.cancel?.() } catch {}
+    throw upstreamError(limitText, 502, { internal: true })
+  }
+  if (!response.body) return ""
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let total = 0
+  let text = ""
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) throw upstreamError(limitText, 502, { internal: true })
+      text += decoder.decode(value, { stream: true })
+    }
+    text += decoder.decode()
+    return text
+  } finally {
+    try { await reader.cancel() } catch {}
   }
 }
 

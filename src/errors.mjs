@@ -16,7 +16,6 @@ export const CODES = Object.freeze({
   upstreamError: "upstream_error",
   internalError: "internal_error",
   notImplemented: "not_implemented",
-  deviceBindingConflict: "device_binding_conflict",
   quotaExhausted: "quota_exhausted",
   planRequired: "plan_required",
   accountDisabled: "account_disabled",
@@ -38,10 +37,10 @@ export function upstreamError(message, status = 0, extra = {}) {
 }
 
 export function isAuthFailure(error) {
-  const status = Number(error?.status) || 0
-  if (status === 401 || status === 403) return true
+  if (error?.sessionExpired) return true
+  if (Number(error?.status) === 401) return true
   const code = String(error?.upstreamCode || error?.code || "").toUpperCase()
-  return /INVALID_TOKEN|TOKEN_EXPIRED|UNAUTHORIZED|SESSION_EXPIRED/.test(code)
+  return /INVALID_TOKEN|TOKEN_EXPIRED|UNAUTHORIZED|SESSION_EXPIRED|LOGIN_REQUIRED/.test(code)
 }
 
 /**
@@ -74,9 +73,10 @@ export function upstreamStatus(code, status = 0) {
 }
 
 export function errorCode(error) {
+  if (error?.accountDisabled) return CODES.accountDisabled
   if (error?.audit) return CODES.auditBlocked
   if (error?.internal) return CODES.internalError
-  if (error?.idle || error?.truncated) return CODES.upstreamTimeout
+  if (error?.idle) return CODES.upstreamTimeout
   const status = Number(error?.status) || 0
   if (status === 400) return CODES.invalidRequest
   if (status === 401) return CODES.sessionExpired
@@ -95,11 +95,13 @@ export function errorCode(error) {
 export function chatErrorStatus(error) {
   const status = Number(error?.status) || 0
   if (error?.audit) return 400
-  if (status === 401 || status === 403) return 401
+  if (status === 401) return 401
+  // 403 是「套餐/账号状态」不是登录失效：原样给宿主，别触发换号/续期。
+  if (status === 403) return 403
   if (status === 402) return 402
   if (status === 409) return 409
   if (status === 429) return 429
-  if (status === 400 || status === 404 || status === 422) return status === 404 ? 404 : 400
+  if (status === 400 || status === 404 || status === 422) return status
   return status >= 500 ? status : 502
 }
 
@@ -139,7 +141,9 @@ export function httpError(status, body, prefix = "MuseWork") {
   // 端点 404（API 改路径）不是「模型不存在」；404 会让宿主只搁置模型，改成上游故障。
   if (mapped === 404 && !/MODEL_NOT_FOUND|NO_SUCH_MODEL|MODEL_UNAVAILABLE/i.test(code)) mapped = 502
   const error = upstreamError(`${prefix} 上游返回 ${code || status}：${message}`, mapped, { upstreamCode: code })
-  if (mapped === 401) error.sessionExpired = true
-  if (mapped === 403) error.permissionDenied = true
+  const upper = code.toUpperCase()
+  if (/INVALID_TOKEN|TOKEN_EXPIRED|SESSION_EXPIRED|UNAUTHORIZED|LOGIN_REQUIRED/.test(upper)) error.sessionExpired = true
+  if (/ACCOUNT_BANNED|ACCOUNT_DISABLED/.test(upper)) error.accountDisabled = true
+  if (/AUDIT/.test(upper)) error.audit = true
   return error
 }

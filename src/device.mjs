@@ -10,10 +10,11 @@ import path from "node:path"
 import { createHash, randomBytes } from "node:crypto"
 
 import { LOCAL_APP_DIR, LOCAL_SCOPE_PREFIX } from "./constants.mjs"
+import { readJsonFile } from "./files.mjs"
 
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
 
-export function magpieConfigDir(env = process.env) {
+function magpieConfigDir(env = process.env) {
   return env.MAGPIE_CONFIG_DIR?.trim() || path.join(os.homedir(), ".config", "magpie")
 }
 
@@ -40,17 +41,6 @@ function randomId(length = 12) {
   return out
 }
 
-function readJson(file) {
-  try {
-    const text = fs.readFileSync(file, "utf8")
-    if (!text.trim()) return null
-    const value = JSON.parse(text)
-    return value && typeof value === "object" ? value : null
-  } catch {
-    return null
-  }
-}
-
 /**
  * 读取（或创建）插件自己的设备身份。
  * 文件：~/.config/magpie/musework-device.json
@@ -58,7 +48,7 @@ function readJson(file) {
 export function loadDevice(env = process.env) {
   const dir = magpieConfigDir(env)
   const file = path.join(dir, "musework-device.json")
-  const existing = readJson(file)
+  const existing = readJsonFile(file)
   const id = typeof existing?.id === "string" ? existing.id.trim() : ""
   if (id && id.length <= 128 && !/[\r\n]/.test(id)) {
     return {

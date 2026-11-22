@@ -12,8 +12,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { BASE, PATHS } from "./constants.mjs"
-import { userIdOf } from "./auth.mjs"
+import { refreshAccess } from "./auth.mjs"
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -130,13 +129,18 @@ export function browserCandidates(platformName = process.platform, env = process
 }
 
 /** 先查常见安装路径（快），都没有再翻注册表。 */
-export function findBrowser() {
-  const plain = browserCandidates(process.platform, process.env, () => "")
-  const hit = plain.find((file) => existsSync(file))
+export function findBrowser(
+  platformName = process.platform,
+  env = process.env,
+  lookup = registryAppPath,
+  exists = existsSync,
+) {
+  const plain = browserCandidates(platformName, env, () => "")
+  const hit = plain.find((file) => exists(file))
   if (hit) return hit
-  if (process.platform === "win32") {
+  if (platformName === "win32") {
     for (const exe of WIN_REGISTRY_BROWSERS) {
-      const found = registryAppPath(exe)
+      const found = lookup(exe)
       if (found) return found
     }
   }
@@ -171,6 +175,36 @@ async function waitForFile(file, timeoutMs) {
   return false
 }
 
+/** 等浏览器进程真正退出（Windows 删除 profile 前必须）。 */
+function waitChildExit(child, timeoutMs) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL") } catch {}
+      resolve()
+    }, timeoutMs)
+    child.once("exit", () => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+}
+
+async function removeProfile(dir) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+      return
+    } catch (error) {
+      if (attempt === 3) {
+        console.warn(`[magpie-musework] 临时浏览器 profile 清理失败：${error.message}`)
+        return
+      }
+      await sleep(600 * (attempt + 1))
+    }
+  }
+}
+
 function cdpConnect(url) {
   return new Promise((resolve, reject) => {
     if (typeof WebSocket !== "function") {
@@ -180,16 +214,41 @@ function cdpConnect(url) {
     const socket = new WebSocket(url)
     const pending = new Map()
     let next = 1
-    socket.onopen = () => resolve({
-      send(method, params) {
-        const id = next++
-        return new Promise((res, rej) => {
-          pending.set(id, { res, rej })
-          socket.send(JSON.stringify({ id, method, params: params ?? {} }))
-        })
-      },
-      close() { try { socket.close() } catch {} },
-    })
+    let opened = false
+    let closed = false
+    // 浏览器关掉/调试端口断开时，挂着的命令必须立刻失败，否则登录轮询会永远卡住。
+    const fail = (message) => {
+      const error = new Error(message)
+      for (const waiter of pending.values()) waiter.rej(error)
+      pending.clear()
+      if (opened) return
+      opened = true
+      reject(error)
+    }
+    socket.onopen = () => {
+      if (closed) return
+      opened = true
+      resolve({
+        send(method, params) {
+          if (closed) return Promise.reject(new Error("浏览器调试连接已关闭"))
+          const id = next++
+          return new Promise((res, rej) => {
+            pending.set(id, { res, rej })
+            try {
+              socket.send(JSON.stringify({ id, method, params: params ?? {} }))
+            } catch (error) {
+              pending.delete(id)
+              rej(error)
+            }
+          })
+        },
+        close() {
+          closed = true
+          try { socket.close() } catch {}
+          fail("浏览器调试连接已关闭")
+        },
+      })
+    }
     socket.onmessage = (event) => {
       let message
       try { message = JSON.parse(typeof event.data === "string" ? event.data : String(event.data)) } catch { return }
@@ -199,7 +258,16 @@ function cdpConnect(url) {
       if (message.error) waiter.rej(new Error(message.error.message || "CDP 错误"))
       else waiter.res(message.result)
     }
-    socket.onerror = () => reject(new Error("连不上浏览器的调试端口"))
+    socket.onerror = () => {
+      if (closed) return
+      closed = true
+      fail("连不上浏览器的调试端口")
+    }
+    socket.onclose = () => {
+      if (closed) return
+      closed = true
+      fail("浏览器调试连接已关闭")
+    }
   })
 }
 
@@ -230,43 +298,31 @@ export function refreshTokenOf(cookies) {
   return ""
 }
 
-/** 用 refresh_token 换 access_token（服务端会作废旧 access_token）。 */
-async function exchangeRefreshToken(refreshToken, fetchImpl = fetch) {
-  if (!refreshToken) return null
-  try {
-    const response = await fetchImpl(`${BASE}${PATHS.refresh}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: `refresh_token=${refreshToken}` },
-      signal: AbortSignal.timeout(20_000),
-    })
-    if (!response.ok) return null
-    const json = await response.json()
-    const data = json?.data && typeof json.data === "object" ? json.data : json
-    const access = typeof data?.access_token === "string" ? data.access_token.trim() : ""
-    const expiresIn = Number(data?.expires_in)
-    if (!access || !Number.isFinite(expiresIn) || expiresIn <= 0) return null
-    return { access, refresh: refreshToken, expires: Date.now() + expiresIn * 1000, uid: userIdOf(access), source: "browser" }
-  } catch {
-    return null
-  }
-}
-
 /**
  * 读登录态；没有就返回 null。
  * 优先 **浏览器级** Storage.getCookies（不 attach 页面、不碰 Runtime 域），
  * 拿不到 refresh_token 再回退到页面里读 localStorage.musa_auth。
  */
-async function readLoginState(port, fetchImpl = fetch) {
+async function readLoginState(port, { fetchImpl = fetch, device, signal } = {}) {
   // ① 浏览器级 cookie（最稳，也最不容易被 Turnstile 风控盯上）
   let browser = null
   try {
     browser = await browserClient(port)
     if (browser) {
       const result = await browser.send("Storage.getCookies", {})
-      const cred = await exchangeRefreshToken(refreshTokenOf(result?.cookies), fetchImpl)
-      if (cred) return cred
+      const token = refreshTokenOf(result?.cookies)
+      if (token) {
+        try {
+          const renewed = await refreshAccess(fetchImpl, token, device, { signal })
+          return { ...renewed, uid: renewed.accountId || "", source: "browser" }
+        } catch (error) {
+          if (signal?.aborted) throw error
+          // cookie 过期/被风控时退回页面 localStorage（里面可能还有可用 access_token）。
+        }
+      }
     }
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw error
     // 浏览器级读不到就回退
   } finally {
     browser?.close()
@@ -300,7 +356,9 @@ async function readLoginState(port, fetchImpl = fetch) {
 }
 
 /** 打开临时浏览器登录，返回 {access, refresh, expires, uid}；超时/取消会抛错。 */
-export async function chromiumLogin({ browser, url, timeoutMs = 5 * 60 * 1000, signal, fetchImpl = fetch } = {}) {
+export async function chromiumLogin({
+  browser, url, timeoutMs = 5 * 60 * 1000, signal, fetchImpl = fetch, device,
+} = {}) {
   const exe = browser || findBrowser()
   if (!exe) throw new Error("没有找到 Chromium 内核浏览器（Chrome / Edge / 360极速 / QQ 等）")
   const profile = mkdtempSync(join(tmpdir(), "magpie-musework-"))
@@ -326,21 +384,18 @@ export async function chromiumLogin({ browser, url, timeoutMs = 5 * 60 * 1000, s
     while (Date.now() < deadline) {
       signal?.throwIfAborted()
       let cred = null
-      try { cred = await readLoginState(port, fetchImpl) } catch {}
+      try { cred = await readLoginState(port, { fetchImpl, device, signal }) } catch (error) {
+        if (signal?.aborted) throw error
+      }
       if (cred) return cred
       await sleep(2000)
     }
     throw new Error(`等待登录超时（${Math.max(1, Math.round(timeoutMs / 60_000))} 分钟）`)
   } finally {
     try { child.kill("SIGTERM") } catch {}
-    const cleanup = (attempt = 0) => {
-      try {
-        rmSync(profile, { recursive: true, force: true })
-      } catch (error) {
-        if (attempt < 2) setTimeout(() => cleanup(attempt + 1), 800).unref?.()
-        else console.warn(`[magpie-musework] 临时浏览器 profile 清理失败（已重试 3 次）：${error.message}`)
-      }
-    }
-    setTimeout(() => cleanup(), 1500).unref?.()
+    // Windows 上浏览器退出后 profile 还被占用一会儿，先等进程真正退出再删；
+    // 删不掉的重试必须真的等，不能 unref（否则插件退出时目录残留）。
+    await waitChildExit(child, 5_000)
+    await removeProfile(profile)
   }
 }
