@@ -7,10 +7,6 @@ function sse(event, data, id = 1) {
   return `id:${id}\nevent:${event}\ndata:${JSON.stringify(data)}\n\n`
 }
 
-function framesOf(translator, text) {
-  return translator.push(text)
-}
-
 function toolCallFrames(translator) {
   const frames = []
   frames.push(...translator.push(sse("component.start", {
@@ -49,6 +45,43 @@ test("collect 模式直接累积工具调用，已执行工具不伪装成待客
   assert.equal(calls[0].function.name, "web_search")
   assert.equal(calls[0].function.arguments, '{"type":"info","time":"day"}')
   assert.equal(folded.choices[0].finish_reason, "stop")
+})
+
+test("同一 group 的多个工具调用使用不同 id，并各自保留参数", () => {
+  const translator = new MuseTranslator("m", { collect: true })
+  translator.push(sse("component.start", {
+    component_type: "tool_call", id: "tc1", payload: { tool_name: "web_search", tool_call_group_id: "call-1" },
+  }, 1))
+  translator.push(sse("component.start", {
+    component_type: "tool_call", id: "tc2", payload: { tool_name: "read_file", tool_call_group_id: "call-1" },
+  }, 2))
+  translator.push(sse("component.content", {
+    component_type: "tool_call", id: "tc1", payload: { content: '{"query":"x"}' },
+  }, 3))
+  translator.push(sse("component.content", {
+    component_type: "tool_call", id: "tc2", payload: { content: '{"path":"a.txt"}' },
+  }, 4))
+  translator.push(sse("session.idle", {}, 5))
+
+  const calls = translator.toCompletion().choices[0].message.tool_calls
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls.map((call) => call.id), ["call-1", "call-1#1"])
+  assert.deepEqual(calls.map((call) => call.function.arguments), ['{"query":"x"}', '{"path":"a.txt"}'])
+})
+
+test("对象形式的工具参数序列化后透传，不丢内容", () => {
+  const translator = new MuseTranslator("m", { collect: true })
+  translator.push(sse("component.start", {
+    component_type: "tool_call", id: "tc1", payload: { tool_name: "web_search", tool_call_group_id: "call-1" },
+  }, 1))
+  translator.push(sse("component.content", {
+    component_type: "tool_call", id: "tc1", payload: { content: { type: "info", time: "day" } },
+  }, 2))
+  translator.push(sse("session.idle", {}, 3))
+  assert.equal(
+    translator.toCompletion().choices[0].message.tool_calls[0].function.arguments,
+    '{"type":"info","time":"day"}',
+  )
 })
 
 test("reply 流：role → content → finish → [DONE]", () => {

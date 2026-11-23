@@ -1,29 +1,25 @@
 // 模型指纹：抓「真实上游模型 id」+ 跑身份/行为探针。
 //
-//   MAGPIE_MUSEWORK_TOKEN_FILE=token.txt node scripts/fingerprint.mjs
-//   MAGPIE_MUSEWORK_TOKEN_FILE=token.txt node scripts/fingerprint.mjs gpt-6-astra
+//   node scripts/fingerprint.mjs
+//   node scripts/fingerprint.mjs gpt-6-astra
 //
-// 最有价值的是 model_request 的 component.end 里的 model_timing.model ——
-// 那是服务端实际调用的上游模型 id（例如 deepseek-v4-1-flash-261017）。
-// 再配合身份问答 / 知识截止 / 行为探针，可以判断「GPT-6 Astra」是不是真的。
+// 从本机客户端导入第一个账号。最有价值的是 model_request 的 component.end
+// 里的 model_timing.model —— 那是服务端实际调用的上游模型 id（例如
+// deepseek-v4-1-flash-261017）。再配合身份问答 / 知识截止 / 行为探针，
+// 可以判断「GPT-6 Astra」是不是真的。
 
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
 import { MuseWorkAuthPlugin } from "../index.mjs"
-import { BASE, PATHS } from "../src/constants.mjs"
+import { BASE, LOGIN_LABELS, PATHS } from "../src/constants.mjs"
 import { buildContent, createSession, deleteSession, requestChat, timezoneOf } from "../src/chat.mjs"
 import { resolveAgentChannel } from "../src/catalog.mjs"
 import { loadDevice } from "../src/device.mjs"
 import { SSELines } from "../src/files.mjs"
 import { authHeaders } from "../src/http.mjs"
 
-const tokenFile = String(process.env.MAGPIE_MUSEWORK_TOKEN_FILE || "").trim()
-if (!tokenFile) {
-  console.error("需要 MAGPIE_MUSEWORK_TOKEN_FILE 指向 access_token 文件")
-  process.exit(1)
-}
 // 指纹脚本只做取证：设备身份写临时目录，跑完删掉。
 if (!process.env.MAGPIE_CONFIG_DIR?.trim()) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-fingerprint-"))
@@ -32,14 +28,14 @@ if (!process.env.MAGPIE_CONFIG_DIR?.trim()) {
     try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
   })
 }
-const token = fs.readFileSync(tokenFile, "utf8").trim()
-const device = loadDevice()
 const plugin = await MuseWorkAuthPlugin({}, {})
-const method = plugin.auth.methods.find((m) => m.label.includes("粘贴"))
-const flow = await method.authorize({ token })
+const method = plugin.auth.methods.find((m) => m.label === LOGIN_LABELS.local)
+if (!method) throw new Error("没有可用的本机导入登录方式")
+const flow = await method.authorize()
 const auth = await flow.callback()
 if (auth.type !== "success") throw new Error(`登录失败：${auth.error || "unknown"}`)
-const getAuth = async () => auth
+const token = auth.access
+const device = loadDevice()
 
 const models = process.argv.slice(2).filter((arg) => !arg.startsWith("-"))
 const idOnly = process.argv.includes("--id-only")

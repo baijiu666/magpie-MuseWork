@@ -7,9 +7,10 @@
 //   · 不同 magpie 会话之间不会串上下文；
 //   · 失败重试天然是干净的一轮。
 
+import { sleep } from "./async.mjs"
 import { BASE, PATHS, REASONING_EFFORTS } from "./constants.mjs"
 import { chatErrorStatus, errorCode, httpError, upstreamError } from "./errors.mjs"
-import { authHeaders, jsonHeaders, requestJson, unwrap } from "./http.mjs"
+import { authHeaders, jsonHeaders, readLimitedText, requestJson, unwrap } from "./http.mjs"
 import { MuseTranslator } from "./translate.mjs"
 
 const LABELS = Object.freeze({
@@ -213,53 +214,59 @@ export function isConcurrencyLimit(error) {
   return /CONCURRENT/.test(String(error?.message || ""))
 }
 
-function sleep(ms, signal) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(Object.assign(new Error("请求已取消"), { name: "AbortError" }))
-      return
-    }
-    const onAbort = () => {
-      clearTimeout(timer)
-      reject(Object.assign(new Error("请求已取消"), { name: "AbortError" }))
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener?.("abort", onAbort)
-      resolve()
-    }, ms)
-    timer.unref?.()
-    signal?.addEventListener?.("abort", onAbort, { once: true })
-  })
-}
-
 const MAX_ATTEMPTS = 3
+const STREAM_IDLE_MS = 120_000
+const ERROR_BODY_MAX_BYTES = 64 * 1024
 
 /**
  * 读一条 SSE 流并喂给 translator。
  * onError 返回 true 表示“可以重试”，pump 会停止；否则异常继续上抛。
+ * 上游超过 idleMs 没发任何字节就中止，避免静默流永久占住账号闸门。
  */
-async function pumpStream({ reader, translator, onFrames, onError }) {
+async function pumpStream({ reader, translator, onFrames, onError, idleMs = STREAM_IDLE_MS, onIdle }) {
   const decoder = new TextDecoder()
-  while (!translator.done) {
-    const { done, value } = await reader.read()
-    if (done) {
-      onFrames(translator.push(decoder.decode()))
-      break
-    }
-    try {
-      onFrames(translator.push(decoder.decode(value, { stream: true })))
-    } catch (error) {
-      if (onError?.(error)) break
-      throw error
-    }
+  let idleTimer = null
+  let rejectIdle = null
+  const idle = idleMs > 0 ? new Promise((_, reject) => { rejectIdle = reject }) : null
+  const armIdle = () => {
+    clearTimeout(idleTimer)
+    if (!idle) return
+    idleTimer = setTimeout(() => {
+      const error = upstreamError(`MuseWork 上游超过 ${Math.round(idleMs / 1000)} 秒没有返回数据`, 504, { idle: true })
+      try { onIdle?.(error) } catch {}
+      rejectIdle(error)
+    }, idleMs)
   }
-  if (!translator.done) {
-    try {
-      onFrames(translator.finish())
-    } catch (error) {
-      if (onError?.(error)) return
-      throw error
+  try {
+    while (!translator.done) {
+      armIdle()
+      const { done, value } = idle ? await Promise.race([reader.read(), idle]) : await reader.read()
+      if (done) {
+        try {
+          onFrames(translator.push(decoder.decode()))
+        } catch (error) {
+          if (onError?.(error)) return
+          throw error
+        }
+        break
+      }
+      try {
+        onFrames(translator.push(decoder.decode(value, { stream: true })))
+      } catch (error) {
+        if (onError?.(error)) break
+        throw error
+      }
     }
+    if (!translator.done) {
+      try {
+        onFrames(translator.finish())
+      } catch (error) {
+        if (onError?.(error)) return
+        throw error
+      }
+    }
+  } finally {
+    clearTimeout(idleTimer)
   }
 }
 
@@ -281,7 +288,7 @@ export async function requestChat(fetchImpl, { token, device, payload, signal } 
       signal: combined,
     })
     if (!response.ok) {
-      const text = await response.text().catch(() => "")
+      const text = await readLimitedText(response, ERROR_BODY_MAX_BYTES).catch(() => "")
       let parsed = null
       try { parsed = text ? JSON.parse(text) : null } catch { parsed = null }
       throw httpError(response.status, parsed ?? text)
@@ -314,6 +321,7 @@ export async function museChat({
   stream,
   signal,
   onDone,
+  idleMs = STREAM_IDLE_MS,
 }) {
   const content = buildContent(body?.messages)
   if (!content.length) throw upstreamError("messages 不能为空", 400, { code: "invalid_request" })
@@ -364,7 +372,7 @@ export async function museChat({
           const translator = new MuseTranslator(modelKey, { collect: true })
           const reader = response.body.getReader()
           try {
-            await pumpStream({ reader, translator, onFrames: () => {} })
+            await pumpStream({ reader, translator, onFrames: () => {}, idleMs })
           } finally {
             try { await reader.cancel() } catch {}
             await deleteSession(fetchImpl, { token, device, sessionId: session.sessionId })
@@ -445,9 +453,12 @@ export async function museChat({
               reader,
               translator,
               onFrames: emit,
+              idleMs,
+              onIdle: (error) => turnController.abort(error),
               onError: (error) => {
                 // 还没往外发过任何帧 → 可以安全重试；已经发过正文就如实报错。
-                if (isConcurrencyLimit(error) && attempt < MAX_ATTEMPTS && !signal?.aborted) {
+                if (!translator.started && !cancelled && !signal?.aborted
+                    && isConcurrencyLimit(error) && attempt < MAX_ATTEMPTS) {
                   retry = true
                   return true
                 }

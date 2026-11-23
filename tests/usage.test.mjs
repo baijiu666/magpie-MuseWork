@@ -78,6 +78,24 @@ test("清理后完成的旧 usage 不能重新写入缓存，也不删除替代�
   assert.equal(freshCalls, 1)
 })
 
+test("清理后完成的旧套餐不再回写 limiter 回调", async (t) => {
+  clearUsageCache()
+  t.after(() => clearUsageCache())
+  let release
+  let applied = 0
+  const task = computeUsage({
+    fetchImpl: usageFetch({ limit: 5, onBalance: () => new Promise((resolve) => { release = resolve }) }),
+    token: "token",
+    accountId: "account",
+    onSubscription: (subscription) => { applied = subscription.maxConcurrentSessions },
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+  clearUsageCache("account")
+  release()
+  await task
+  assert.equal(applied, 0)
+})
+
 test("余额鉴权失败不会被可选的套餐故障吞掉；套餐故障仍可降级", async (t) => {
   clearUsageCache()
   t.after(() => clearUsageCache())

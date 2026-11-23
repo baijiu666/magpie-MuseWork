@@ -5,14 +5,15 @@
 //   node scripts/probe.mjs --plain    # 非流式（折叠成 chat.completion）
 //   node scripts/probe.mjs --usage    # 额度卡片
 //
-// 只读本机客户端登录态；设备身份写临时目录，不污染 ~/.config/magpie。
+// 从本机客户端导入第一个账号；设备身份写临时目录，不污染 ~/.config/magpie。
 
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
 import { MuseWorkAuthPlugin } from "../index.mjs"
-import { BASE, PATHS } from "../src/constants.mjs"
+import { BASE, LOGIN_LABELS, PATHS } from "../src/constants.mjs"
+import { SSELines } from "../src/files.mjs"
 
 // 插件工厂会调 loadDevice()：给探针一个一次性配置目录，跑完删掉。
 if (!process.env.MAGPIE_CONFIG_DIR?.trim()) {
@@ -27,14 +28,9 @@ const args = new Set(process.argv.slice(2))
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 
 const plugin = await MuseWorkAuthPlugin({}, {})
-const tokenFile = String(process.env.MAGPIE_MUSEWORK_TOKEN_FILE || "").trim()
-const method = tokenFile
-  ? plugin.auth.methods.find((item) => item.label.includes("粘贴"))
-  : plugin.auth.methods.find((item) => item.label.includes("本机"))
+const method = plugin.auth.methods.find((item) => item.label === LOGIN_LABELS.local)
 if (!method) throw new Error("没有可用的登录方式")
-
-const inputs = tokenFile ? { token: fs.readFileSync(tokenFile, "utf8").trim() } : undefined
-const flow = await method.authorize(inputs)
+const flow = await method.authorize()
 const auth = await flow.callback()
 if (auth.type !== "success") {
   console.error("登录失败：", auth)
@@ -87,17 +83,14 @@ if (args.has("--plain")) {
 } else {
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
-  let buffer = ""
+  const lines = new SSELines()
   let content = ""
   let reasoning = ""
-  const consume = (block) => {
-    const event = /event:\s*(\S+)/.exec(block)?.[1] || ""
-    for (const line of block.split(/\r?\n/)) {
-      if (!line.startsWith("data:")) continue
-      const payload = line.slice(5).trim()
-      if (!payload || payload === "[DONE]") continue
+  const consume = (events) => {
+    for (const { event, data } of events) {
+      if (!data || data === "[DONE]") continue
       let frame
-      try { frame = JSON.parse(payload) } catch { continue }
+      try { frame = JSON.parse(data) } catch { continue }
       if (event === "component.content" && frame.component_type === "reply") {
         content += frame.payload?.content_delta || frame.payload?.content || frame.payload?.delta || ""
       }
@@ -108,17 +101,14 @@ if (args.has("--plain")) {
   }
   while (true) {
     const { done, value } = await reader.read()
-    if (done) break
-    const chunk = decoder.decode(value, { stream: true })
-    process.stdout.write(chunk)
-    buffer += chunk
-    let index
-    while ((index = buffer.indexOf("\n\n")) >= 0) {
-      consume(buffer.slice(0, index))
-      buffer = buffer.slice(index + 2)
+    const chunk = decoder.decode(value, { stream: !done })
+    if (chunk) process.stdout.write(chunk)
+    consume(lines.push(chunk))
+    if (done) {
+      consume(lines.finish())
+      break
     }
   }
-  if (buffer.trim()) consume(buffer)
   console.log("\n\n正文：", JSON.stringify(content))
   console.log("思考：", JSON.stringify(reasoning.slice(0, 200)))
 }

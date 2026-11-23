@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { EventEmitter } from "node:events"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import test from "node:test"
 
@@ -72,6 +73,17 @@ test("常见浏览器路径命中时不查注册表", () => {
   )
   assert.equal(found, "C:\\custom\\chrome.exe")
   assert.equal(registryCalls, 0)
+})
+
+test("findBrowser 在 Linux 使用注入的 PATH 查找浏览器", {
+  skip: process.platform === "win32" ? "Windows 盘符冒号无法模拟 POSIX PATH" : false,
+}, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "musework-browser-bin-"))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const expected = path.join(dir, "google-chrome")
+  fs.writeFileSync(expected, "")
+  const found = findBrowser("linux", { PATH: dir }, () => "")
+  assert.equal(found, expected)
 })
 
 test("findBrowser 返回字符串（找不到也不能抛）", () => {

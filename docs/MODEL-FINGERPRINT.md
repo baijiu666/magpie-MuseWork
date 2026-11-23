@@ -56,5 +56,6 @@
 ## 插件侧处理
 
 `src/catalog.mjs` 的 `fetchCatalog` 只保留 `available !== false` 的模型，
-所以 Free 账号在 Magpie 里只看到 `gpt-6-luna` 和 `deepseek-v4-1-flash`。
+所以 Free 账号登录后在 Magpie 里只看到 `gpt-6-luna` 和 `deepseek-v4-1-flash`；
+未登录时的静态兜底表仍会列出全部五个模型。
 付费账号的 `available:true` 模型会正常出现，不受影响。

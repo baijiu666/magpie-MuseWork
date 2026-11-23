@@ -12,20 +12,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+import { sleep } from "./async.mjs"
 import { normalizeCredential, refreshAccess } from "./auth.mjs"
-
-const sleep = (ms, signal) => new Promise((resolve, reject) => {
-  if (signal?.aborted) { reject(signal.reason); return }
-  const timer = setTimeout(() => {
-    signal?.removeEventListener?.("abort", onAbort)
-    resolve()
-  }, ms)
-  const onAbort = () => {
-    clearTimeout(timer)
-    reject(signal.reason)
-  }
-  signal?.addEventListener?.("abort", onAbort, { once: true })
-})
 
 const WIN_REGISTRY_BROWSERS = [
   "chrome.exe",
@@ -45,9 +33,9 @@ const WIN_REGISTRY_BROWSERS = [
   "Quark.exe",
 ]
 
-function which(name) {
-  const path = String(process.env.PATH || "")
-  const sep = process.platform === "win32" ? ";" : ":"
+function which(name, env = process.env, platformName = process.platform) {
+  const path = String(env.PATH || "")
+  const sep = platformName === "win32" ? ";" : ":"
   for (const dir of path.split(sep)) {
     if (!dir) continue
     const file = join(dir, name)
@@ -128,7 +116,7 @@ export function browserCandidates(platformName = process.platform, env = process
     candidates.push(...winBrowserPaths(env))
   } else {
     for (const name of ["google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"]) {
-      const found = which(name)
+      const found = which(name, env, platformName)
       if (found) candidates.push(found)
     }
   }
@@ -142,7 +130,7 @@ export function findBrowser(
   lookup = registryAppPath,
   exists = existsSync,
 ) {
-  const plain = browserCandidates(platformName, env, () => "")
+  const plain = browserCandidates(platformName, env)
   const hit = plain.find((file) => exists(file))
   if (hit) return hit
   if (platformName === "win32") {

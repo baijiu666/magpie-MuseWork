@@ -16,7 +16,7 @@ magpie 宿主
    │                                                   GET  /api/v1/subscription
    │  ④ 每日签到               → auth.checkin()      → GET  /api/v1/daily-rewards/status
    │                                                   POST /api/v1/daily-rewards/claim
-   └─ 登录/续期                → auth.methods/refresh → POST /api/v2/auth/sessions
+   └─ 登录/续期                → auth.methods/refresh → POST /api/v2/auth/sessions（插件不调用）
                                                        POST /api/v1/auth/tokens/refresh
                                                        GET  /api/v1/users/self
 ```
@@ -26,22 +26,29 @@ magpie 宿主
 | 读取 | 文件 | 用途 | 代码 |
 |---|---|---|---|
 | 设备身份 | `~/.config/magpie/musework-device.json` | 生成/复用 `X-Device-ID` | `src/device.mjs` |
-| 当前账号 | `~/.musa/active-account.json` | 取 `localScopeId` / `accountId` | `src/auth.mjs` `readLocalAccounts` |
-| 登录态 | `~/.musa/users/<sha256("musa-browser-v1\0"+uid)>/auth-token.json` | `access_token` / `refresh_token` / `expires_at` | 同上 |
-| 旧布局兜底 | `~/.musa/auth-token.json`、`~/.musa/users/*/auth-token.json` | 同上 | 同上 |
+| 当前账号 | 用户目录 `.musa/active-account.json` | 取 `localScopeId` / `accountId` | `src/auth.mjs` `readLocalAccounts` |
+| 账号清单 | 每个候选目录下的 `accounts.json` | 枚举全部账号、跳过 `signedOutAt` | 同上 |
+| 登录态 | `.musa/users/<sha256("musa-browser-v1\0"+uid)>/auth-token.json` | `access_token` / `refresh_token` / `expires_at` | 同上 |
+| 平台兼容 | Windows `%APPDATA%`/`%LOCALAPPDATA%\MuseWork`、macOS `~/Library/Application Support/MuseWork`、Linux `$XDG_CONFIG_HOME/MuseWork` | Electron 标准 userData 兜底 | `src/device.mjs` `localAppHomes` |
+| 旧布局兜底 | `.musa/auth-token.json`、`.musa/users/*/auth-token.json` | 同上 | 同上 |
+| 路径覆盖 | `MAGPIE_MUSEWORK_HOME`（单目录）、`MAGPIE_MUSEWORK_USER_HOME`（测试/多用户） | 不设置时用当前用户目录 | `src/device.mjs` |
 
-## 2. 登录链路（三选一）
+## 2. 登录链路（二选一）
 
-### 2A. 从本机客户端导入（零输入）
+### 2A. 从本机导入（零输入，支持多账号）
 
 ```
-读 ~/.musa/active-account.json → localScopeId
-读 ~/.musa/users/<hash>/auth-token.json
+扫描 .musa + 各平台 Electron 数据目录
+读 active-account.json → localScopeId（当前账号优先）
+读 accounts.json → 全部未登出账号
+读 users/<hash>/auth-token.json（目录扫描兜底）
   └─ 若 access_token 过期且带 refresh_token：
        POST /api/v1/auth/tokens/refresh
 GET  /api/v1/users/self        （校验并取显示名）
 → {type:"success", access, refresh, expires, accountId, uid, metadata}
 ```
+
+每次点「从本机导入」导入下一个账号；全部导入后再点会提示。
 
 ### 2B. 浏览器登录（打开 museai.im）
 
@@ -67,12 +74,7 @@ JSON.stringify({ auth: localStorage.getItem("musa_auth"), uid: localStorage.getI
 >
 > ⚠ Turnstile 是**风险评分**制：同一出口 IP 连续挑战可能一直不过（实测有时 2s 出 token、
 > 有时 35s 超时）。失败时页面显示「人机验证未完成，请重试」，**再点一次「登录」**即可重新发起；
-> 持续失败就改用「粘贴 Access Token」或「从本机客户端导入」。
-
-### 2C. 粘贴 Access Token
-
-只解析本地字符串（裸 JWT / `Bearer …` / `auth-token.json` 全文），
-然后 `GET /api/v1/users/self` 校验；不发登录请求。
+> 持续失败就改用「从本机导入」。
 
 ## 3. 续期链路
 
@@ -280,7 +282,8 @@ Content-Type: application/json
 
 | 情况 | 行为 |
 |---|---|
-| `CONCURRENT_SESSION_LIMIT_EXCEEDED`（HTTP 200 + SSE error） | **每账号一个**闸门（`src/semaphore.mjs`，按 `cacheKeyOf(auth)` 分桶，limit = `max_concurrent_sessions`）；账号间互不排队。还没发正文时 1s/2s 退避重试，最多 3 次 |
+| `CONCURRENT_SESSION_LIMIT_EXCEEDED`（HTTP 200 + SSE error） | **每账号一个**闸门（`src/semaphore.mjs`，按 JWT uid/账号分桶，limit = `max_concurrent_sessions`）；`maxConcurrency` 取各账号容量之和，账号间可并行。还没发正文时 1s/2s 退避重试，最多 3 次 |
+| 流静默 | 120 秒没有上游字节 → 504 `upstream_timeout`，中止上游并删除会话 |
 | `401` / `USER_INVALID_TOKEN` | 标记 `session_expired`，宿主换号或要求重登 |
 | 5xx / 超时 | 原样透传（502/503/504），宿主换号 |
 | 客户端 abort | 立即 abort 上游 fetch、取消上游流；后台删会话完成后才释放账号闸门；取消后不再重试 |

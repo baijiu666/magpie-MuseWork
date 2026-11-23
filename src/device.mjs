@@ -18,10 +18,26 @@ function magpieConfigDir(env = process.env) {
   return env.MAGPIE_CONFIG_DIR?.trim() || path.join(os.homedir(), ".config", "magpie")
 }
 
-/** 本机 MuseWork 客户端的数据目录（支持 MAGPIE_MUSEWORK_HOME 覆盖）。 */
-export function localAppHome(env = process.env) {
+/**
+ * 本机 MuseWork 客户端的数据目录候选（支持 MAGPIE_MUSEWORK_HOME 覆盖）。
+ * 官方客户端的 .musa 位于用户目录，三个平台都适用；另外兼容 Electron
+ * 标准 userData 位置，客户端若改用系统目录也能导入。
+ */
+export function localAppHomes(env = process.env, platformName = process.platform) {
   const override = env.MAGPIE_MUSEWORK_HOME?.trim()
-  return override || path.join(os.homedir(), LOCAL_APP_DIR)
+  if (override) return [override]
+  const home = env.MAGPIE_MUSEWORK_USER_HOME?.trim() || os.homedir()
+  const homes = [path.join(home, LOCAL_APP_DIR)]
+  if (platformName === "win32") {
+    for (const root of [env.APPDATA, env.LOCALAPPDATA]) {
+      if (root?.trim()) homes.push(path.join(root.trim(), "MuseWork"))
+    }
+  } else if (platformName === "darwin") {
+    homes.push(path.join(home, "Library", "Application Support", "MuseWork"))
+  } else {
+    homes.push(path.join(env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config"), "MuseWork"))
+  }
+  return [...new Set(homes)]
 }
 
 /** 用户目录名（main.cjs 的 Nr()：sha256("musa-browser-v1\0"+uid).slice(0,32)）。 */

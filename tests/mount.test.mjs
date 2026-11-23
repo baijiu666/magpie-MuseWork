@@ -12,6 +12,8 @@ process.on("exit", () => {
 
 const { MuseWorkAuthPlugin, _internal } = await import("../index.mjs")
 const { clearAgentCache } = await import("../src/catalog.mjs")
+const { LOGIN_LABELS } = await import("../src/constants.mjs")
+const { localUserDirName } = await import("../src/device.mjs")
 const { clearUsageCache } = await import("../src/usage.mjs")
 
 function jwt(payload) {
@@ -21,6 +23,39 @@ function jwt(payload) {
 }
 
 const TOKEN = jwt({ user_id: "10000000001", exp: Math.floor(Date.now() / 1000) + 86400 })
+
+function localHome(t, credentials) {
+  const previous = process.env.MAGPIE_MUSEWORK_HOME
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "musework-local-"))
+  process.env.MAGPIE_MUSEWORK_HOME = home
+  t.after(() => {
+    try { fs.rmSync(home, { recursive: true, force: true }) } catch {}
+    if (previous === undefined) delete process.env.MAGPIE_MUSEWORK_HOME
+    else process.env.MAGPIE_MUSEWORK_HOME = previous
+  })
+  for (const [index, cred] of credentials.entries()) {
+    const dir = path.join(home, "users", localUserDirName(cred.uid))
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, "auth-token.json"), JSON.stringify({
+      access_token: cred.access,
+      refresh_token: cred.refresh || "",
+      expires_at: cred.expires || 0,
+      credential_session: { version: 1, loggedIn: true },
+    }))
+    if (index === 0) {
+      fs.writeFileSync(path.join(home, "active-account.json"), JSON.stringify({
+        accountId: cred.uid,
+        localScopeId: cred.uid,
+        kind: "personal",
+      }))
+    }
+  }
+  return home
+}
+
+function localLoginMethod(plugin) {
+  return plugin.auth.methods.find((item) => item.label === LOGIN_LABELS.local)
+}
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } })
@@ -295,7 +330,7 @@ test("usage 给出积分窗口", async () => {
   assert.match(window.display, /291 \/ 300 积分/)
 })
 
-test("maxConcurrency 取账号 limiter 最大值，降级后回落", async () => {
+test("maxConcurrency 随单账号套餐升降", async () => {
   const quota = { maxConcurrentSessions: 5, maxConcurrentTasks: 5 }
   const { impl } = fakeFetch({ subscription: quota })
   const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
@@ -311,6 +346,41 @@ test("maxConcurrency 取账号 limiter 最大值，降级后回落", async () =>
   clearUsageCache(auth.uid)
   await plugin.auth.usage(async () => auth)
   assert.equal(plugin.auth.maxConcurrency, 1)
+})
+
+test("maxConcurrency 是各账号容量之和，多账号可并行", async () => {
+  const quota = { maxConcurrentSessions: 1, maxConcurrentTasks: 1 }
+  const { impl } = fakeFetch({ subscription: quota })
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const first = authObject()
+  const second = {
+    ...authObject(),
+    access: jwt({ user_id: "10000000002", exp: Math.floor(Date.now() / 1000) + 86400 }),
+    uid: "10000000002",
+    accountId: "second@example.com",
+  }
+
+  clearUsageCache(first.uid)
+  clearUsageCache(second.uid)
+  await plugin.auth.usage(async () => first)
+  await plugin.auth.usage(async () => second)
+  assert.equal(plugin.auth.maxConcurrency, 2)
+})
+
+test("uid 缺失时同一 JWT 账号轮换 token 不会多出并发槽", async () => {
+  const quota = { maxConcurrentSessions: 5, maxConcurrentTasks: 5 }
+  const { impl } = fakeFetch({ subscription: quota })
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const first = { access: TOKEN, accountId: "display@example.com" }
+  const second = {
+    access: jwt({ user_id: "10000000001", exp: Math.floor(Date.now() / 1000) + 86400, iat: 1 }),
+    accountId: "display@example.com",
+  }
+
+  clearUsageCache("10000000001")
+  await plugin.auth.usage(async () => first)
+  await plugin.auth.usage(async () => second)
+  assert.equal(plugin.auth.maxConcurrency, 5)
 })
 
 test("maxConcurrency 剔除 30 分钟没再出现的账号", async (t) => {
@@ -401,7 +471,14 @@ test("checkin 活动不可领取但今天未签 → inactive（不误报「已�
   assert.match(result.message, /没有可领取的每日奖励/)
 })
 
-test("过期凭据登录最多续期一次，不吊销刚换发的 token", async () => {
+test("登录只保留浏览器登录与从本机导入两个入口", async () => {
+  const plugin = await MuseWorkAuthPlugin({}, {})
+  assert.equal(plugin.auth.methods.length, 2)
+  assert.deepEqual(plugin.auth.methods.map((item) => item.label), [LOGIN_LABELS.browser, LOGIN_LABELS.local])
+  assert.ok(plugin.auth.methods.every((item) => item.type === "oauth"))
+})
+
+test("过期凭据登录最多续期一次，不吊销刚换发的 token", async (t) => {
   let refreshCalls = 0
   let profileCalls = 0
   const impl = async (input) => {
@@ -416,20 +493,21 @@ test("过期凭据登录最多续期一次，不吊销刚换发的 token", async
     }
     return jsonResponse({ code: "NOT_FOUND" }, 404)
   }
+  localHome(t, [{
+    uid: "10000000001",
+    access: jwt({ user_id: "10000000001", exp: Math.floor(Date.now() / 1000) - 3600 }),
+    refresh: "r",
+    expires: (Math.floor(Date.now() / 1000) - 3600) * 1000,
+  }])
   const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
-  const method = plugin.auth.methods.find((item) => item.label.includes("粘贴"))
-  const flow = await method.authorize({ token: JSON.stringify({
-    access_token: jwt({ user_id: "10000000001", exp: Math.floor(Date.now() / 1000) - 3600 }),
-    refresh_token: "r", expires_at: (Math.floor(Date.now() / 1000) - 3600) * 1000,
-  }) })
-  const result = await flow.callback()
+  const result = await (await localLoginMethod(plugin).authorize()).callback()
   assert.equal(result.type, "failed", result.error)
   assert.equal(refreshCalls, 1)
   assert.equal(profileCalls, 1)
   assert.match(result.error, /still invalid/)
 })
 
-test("新 token 资料请求 401 时也不再次续期", async () => {
+test("新 token 资料请求 401 时也不再次续期", async (t) => {
   let refreshCalls = 0
   let profileCalls = 0
   const impl = async (input) => {
@@ -444,16 +522,15 @@ test("新 token 资料请求 401 时也不再次续期", async () => {
     }
     return jsonResponse({ code: "NOT_FOUND" }, 404)
   }
+  localHome(t, [{ uid: "10000000001", access: TOKEN, refresh: "r", expires: Date.now() + 3600_000 }])
   const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
-  const method = plugin.auth.methods.find((item) => item.label.includes("粘贴"))
-  const flow = await method.authorize({ token: JSON.stringify({ access_token: TOKEN, refresh_token: "r", expires_at: Date.now() + 3600_000 }) })
-  const result = await flow.callback()
+  const result = await (await localLoginMethod(plugin).authorize()).callback()
   assert.equal(result.type, "failed")
   assert.equal(refreshCalls, 1)
   assert.equal(profileCalls, 2)
 })
 
-test("登录前秒级 expires_at 先续期，不先打一次必失败的资料请求", async () => {
+test("登录前秒级 expires_at 先续期，不先打一次必失败的资料请求", async (t) => {
   let refreshCalls = 0
   let profileCalls = 0
   const impl = async (input) => {
@@ -468,25 +545,12 @@ test("登录前秒级 expires_at 先续期，不先打一次必失败的资料�
     }
     return jsonResponse({ code: "NOT_FOUND" }, 404)
   }
+  localHome(t, [{ uid: "10000000001", access: TOKEN, refresh: "r", expires: 1000 }])
   const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
-  const method = plugin.auth.methods.find((item) => item.label.includes("粘贴"))
-  const flow = await method.authorize({ token: JSON.stringify({ access_token: TOKEN, refresh_token: "r", expires_at: 1000 }) })
-  const result = await flow.callback()
+  const result = await (await localLoginMethod(plugin).authorize()).callback()
   assert.equal(result.type, "success")
   assert.equal(refreshCalls, 1)
   assert.equal(profileCalls, 1)
-})
-
-test("粘贴 Access Token 登录 → success", async () => {
-  const { impl } = fakeFetch()
-  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
-  const method = plugin.auth.methods.find((item) => item.label.includes("粘贴"))
-  const flow = await method.authorize({ token: TOKEN })
-  const result = await flow.callback()
-  assert.equal(result.type, "success")
-  assert.equal(result.access, TOKEN)
-  assert.equal(result.accountId, "user@example.com")
-  assert.equal(result.uid, "10000000001")
 })
 
 test("本机客户端导入在没登录时给出可操作错误", async (t) => {
@@ -499,11 +563,11 @@ test("本机客户端导入在没登录时给出可操作错误", async (t) => {
     else process.env.MAGPIE_MUSEWORK_HOME = previous
   })
   const plugin = await MuseWorkAuthPlugin({}, {})
-  const method = plugin.auth.methods.find((item) => item.label.includes("本机"))
-  const flow = await method.authorize()
+  const flow = await localLoginMethod(plugin).authorize()
   const result = await flow.callback()
   assert.equal(result.type, "failed")
   assert.match(result.error, /没有找到本机 MuseWork 登录态/)
+  assert.match(result.error, /浏览器登录/)
 })
 
 test("本机有多个账号时逐个导入，导入完给出提示", async (t) => {
@@ -516,7 +580,6 @@ test("本机有多个账号时逐个导入，导入完给出提示", async (t) =
     else process.env.MAGPIE_MUSEWORK_HOME = previous
   })
 
-  const { localUserDirName } = await import("../src/device.mjs")
   const users = ["10000000001", "10000000002"]
   for (const uid of users) {
     const dir = path.join(home, "users", localUserDirName(uid))
@@ -541,7 +604,7 @@ test("本机有多个账号时逐个导入，导入完给出提示", async (t) =
   }
 
   const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
-  const method = plugin.auth.methods.find((item) => item.label.includes("本机"))
+  const method = localLoginMethod(plugin)
   const first = await (await method.authorize()).callback()
   const second = await (await method.authorize()).callback()
   const third = await (await method.authorize()).callback()
@@ -551,6 +614,94 @@ test("本机有多个账号时逐个导入，导入完给出提示", async (t) =
   assert.notEqual(first.uid, second.uid)
   assert.equal(third.type, "failed")
   assert.match(third.error, /都已导入/)
+
+  // 宿主登出（loader 拿不到 auth）后游标复位，可以重新导入。
+  await plugin.auth.loader(async () => ({}))
+  const fourth = await (await method.authorize()).callback()
+  assert.equal(fourth.type, "success")
+})
+
+test("并发双击从本机导入只处理同一个账号一次", async (t) => {
+  localHome(t, [{
+    uid: "10000000001",
+    access: TOKEN,
+    refresh: "refresh-1",
+    expires: Date.now() + 86400_000,
+  }])
+  let profileCalls = 0
+  const impl = async (input) => {
+    const url = String(input?.url || input)
+    if (url.endsWith("/api/v1/users/self")) {
+      profileCalls += 1
+      await new Promise((resolve) => setImmediate(resolve))
+      return jsonResponse({ data: { id: "10000000001", email: "user@example.com" } })
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const method = localLoginMethod(plugin)
+  const first = await method.authorize()
+  const second = await method.authorize()
+  const [a, b] = await Promise.all([first.callback(), second.callback()])
+  assert.deepEqual([a.type, b.type].sort(), ["failed", "success"])
+  assert.equal(profileCalls, 1)
+})
+
+test("取消本机导入不会读取或续期账号", async (t) => {
+  localHome(t, [{
+    uid: "10000000001",
+    access: jwt({ user_id: "10000000001", exp: Math.floor(Date.now() / 1000) - 3600 }),
+    refresh: "refresh-old",
+    expires: (Math.floor(Date.now() / 1000) - 3600) * 1000,
+  }])
+  let refreshCalls = 0
+  let profileCalls = 0
+  const impl = async (input) => {
+    const url = String(input?.url || input)
+    if (url.endsWith("/api/v1/auth/tokens/refresh")) {
+      refreshCalls += 1
+      return jsonResponse({ data: { access_token: TOKEN, expires_in: 3600 } })
+    }
+    if (url.endsWith("/api/v1/users/self")) profileCalls += 1
+    return jsonResponse({ data: { id: "10000000001" } })
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const flow = await localLoginMethod(plugin).authorize()
+  flow.close()
+  const result = await flow.callback()
+  assert.equal(result.type, "failed")
+  assert.equal(refreshCalls, 0)
+  assert.equal(profileCalls, 0)
+})
+
+test("客户端重新登录后同一账号可以再次从本机导入", async (t) => {
+  const home = localHome(t, [{
+    uid: "10000000001",
+    access: TOKEN,
+    refresh: "refresh-1",
+    expires: Date.now() + 86400_000,
+  }])
+  const impl = async (input) => {
+    const url = String(input?.url || input)
+    if (url.endsWith("/api/v1/users/self")) {
+      return jsonResponse({ data: { id: "10000000001", email: "user@example.com" } })
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const method = localLoginMethod(plugin)
+  assert.equal((await (await method.authorize()).callback()).type, "success")
+  assert.equal((await (await method.authorize()).callback()).type, "failed")
+
+  const newAccess = jwt({ user_id: "10000000001", exp: Math.floor(Date.now() / 1000) + 86400, iat: 1 })
+  fs.writeFileSync(path.join(home, "users", localUserDirName("10000000001"), "auth-token.json"), JSON.stringify({
+    access_token: newAccess,
+    refresh_token: "refresh-2",
+    credential_session: { version: 1, loggedIn: true },
+  }))
+  const renewed = await (await method.authorize()).callback()
+  assert.equal(renewed.type, "success")
+  assert.equal(renewed.access, newAccess)
 })
 
 test("并发会话上限：首个请求回 CONCURRENT_SESSION_LIMIT_EXCEEDED，自动重试成功", async () => {
@@ -599,6 +750,81 @@ test("并发会话上限：首个请求回 CONCURRENT_SESSION_LIMIT_EXCEEDED，�
   assert.equal(chatCalls, 2, "应该重试了一次")
   assert.match(text, /"content":"Hi"/)
   assert.doesNotMatch(text, /CONCURRENT_SESSION_LIMIT_EXCEEDED/)
+})
+
+test("已经输出内容后遇到并发错误不重试，避免重复正文", async () => {
+  clearAgentCache()
+  let chatCalls = 0
+  const impl = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : String(input?.url || "")
+    const method = String(init?.method || "GET").toUpperCase()
+    if (url.includes("/api/v1/agents")) {
+      return jsonResponse({ data: { agents: [{
+        agent_id: "agent-1", agent_status: "active", channels: [{ channel_id: "channel-1", channel_type: "web" }],
+      }] } })
+    }
+    if (url.endsWith("/api/v1/sessions") && method === "POST") {
+      return jsonResponse({ data: { session_id: `session-${chatCalls}`, channel_id: "channel-1", agent_id: "agent-1" } })
+    }
+    if (url.includes("/delete")) return jsonResponse({ data: {} })
+    if (url.endsWith("/api/v1/chat/completions")) {
+      chatCalls += 1
+      return sseResponse([
+        sse("component.content", { component_type: "reply", id: "r1", payload: { content_delta: "半截" } }, 1),
+        sse("error", { code: "CONCURRENT_SESSION_LIMIT_EXCEEDED", message: "concurrent" }, 2),
+      ])
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const loader = await plugin.auth.loader(async () => authObject())
+  const response = await loader.fetch("https://museai.im/api/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "deepseek-v4-1-flash", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  })
+  const text = await response.text()
+  assert.equal(chatCalls, 1)
+  assert.equal((text.match(/半截/gu) || []).length, 1)
+  assert.match(text, /CONCURRENT_SESSION_LIMIT_EXCEEDED/)
+  assert.doesNotMatch(text, /"content":"Hi"/)
+})
+
+test("上游静默流按空闲超时报错并释放账号", async () => {
+  clearAgentCache()
+  let deletes = 0
+  const impl = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : String(input?.url || "")
+    const method = String(init?.method || "GET").toUpperCase()
+    if (url.includes("/api/v1/agents")) {
+      return jsonResponse({ data: { agents: [{
+        agent_id: "agent-idle", agent_status: "active", channels: [{ channel_id: "channel-idle", channel_type: "web" }],
+      }] } })
+    }
+    if (url.endsWith("/api/v1/sessions") && method === "POST") {
+      return jsonResponse({ data: { session_id: "session-idle", channel_id: "channel-idle", agent_id: "agent-idle" } })
+    }
+    if (url.includes("/delete")) { deletes += 1; return jsonResponse({ data: {} }) }
+    if (url.endsWith("/api/v1/chat/completions")) {
+      const encoder = new TextEncoder()
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(sse("run.start", { run_id: "idle" }, 1)))
+        },
+      }), { status: 200, headers: { "Content-Type": "text/event-stream" } })
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl, streamIdleMs: 20 })
+  const loader = await plugin.auth.loader(async () => authObject())
+  const response = await loader.fetch("https://museai.im/api/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "deepseek-v4-1-flash", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  })
+  const text = await response.text()
+  assert.match(text, /没有返回数据/)
+  assert.match(text, /"status":504/)
+  assert.equal(deletes, 1)
+  assert.equal(plugin.auth.maxConcurrency, 1)
 })
 
 test("断流返回结构化错误，不输出正常 [DONE]", async () => {

@@ -9,14 +9,13 @@ import {
   jwtPayload,
   maskPhone,
   normalizeCredential,
-  parseTokenInput,
   readLocalAccounts,
   successPayload,
   refreshAccess,
   tokenExpiresAt,
   userIdOf,
 } from "../src/auth.mjs"
-import { localUserDirName } from "../src/device.mjs"
+import { localAppHomes, localUserDirName } from "../src/device.mjs"
 
 function jwt(payload) {
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")
@@ -38,6 +37,20 @@ test("jwtPayload / userIdOf / tokenExpiresAt", () => {
   assert.equal(userIdOf("not-a-jwt"), "")
   assert.equal(tokenExpiresAt(TOKEN), 1826223278 * 1000)
   assert.equal(tokenExpiresAt("bad"), 0)
+})
+
+test("localAppHomes 覆盖官方 .musa 与三个平台的 Electron 数据目录", () => {
+  const home = "/home/alice"
+  const linux = localAppHomes({ MAGPIE_MUSEWORK_USER_HOME: home, XDG_CONFIG_HOME: "/cfg" }, "linux")
+  assert.deepEqual(linux, [path.join(home, ".musa"), path.join("/cfg", "MuseWork")])
+
+  const mac = localAppHomes({ MAGPIE_MUSEWORK_USER_HOME: home }, "darwin")
+  assert.equal(mac[1], path.join(home, "Library", "Application Support", "MuseWork"))
+
+  const win = localAppHomes({ MAGPIE_MUSEWORK_USER_HOME: home, APPDATA: "C:\\Data", LOCALAPPDATA: "C:\\Local" }, "win32")
+  assert.equal(win[0], path.join(home, ".musa"))
+  assert.ok(win.includes(path.join("C:\\Data", "MuseWork")))
+  assert.ok(win.includes(path.join("C:\\Local", "MuseWork")))
 })
 
 test("localUserDirName 用 sha256 前 32 位，稳定不变", () => {
@@ -143,18 +156,88 @@ test("readLocalAccounts 返回全部账号，active 优先且不重复", (t) => 
   assert.equal(userIdOf(list[1].access), "10000000002")
 })
 
-test("parseTokenInput 认裸 token / Bearer / JSON", () => {
-  assert.equal(parseTokenInput(TOKEN).access, TOKEN)
-  assert.equal(parseTokenInput(`Bearer ${TOKEN}`).access, TOKEN)
-  const json = parseTokenInput(JSON.stringify({ access_token: TOKEN, refresh_token: "r" }))
-  assert.equal(json.access, TOKEN)
-  assert.equal(json.refresh, "r")
+test("readLocalAccounts 按 accounts.json 导入多个账号并跳过已登出账号", (t) => {
+  const home = tempHome(t)
+  const ids = ["10000000001", "10000000002", "10000000003"]
+  fs.writeFileSync(path.join(home, "accounts.json"), JSON.stringify({
+    version: 1,
+    accounts: [
+      { accountId: ids[0], email: "a@example.com" },
+      { accountId: ids[1], email: "b@example.com", signedOutAt: Date.now() },
+      { accountId: ids[2], email: "c@example.com" },
+    ],
+  }))
+  for (const id of ids) {
+    const dir = path.join(home, "users", localUserDirName(id))
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, "auth-token.json"), JSON.stringify({
+      access_token: jwt({ user_id: id, exp: Math.floor(Date.now() / 1000) + 3600 }),
+      refresh_token: `refresh-${id}`,
+      credential_session: { loggedIn: true },
+    }))
+  }
+  const list = readLocalAccounts({ MAGPIE_MUSEWORK_HOME: home })
+  assert.deepEqual(list.map((cred) => cred.accountId), [ids[0], ids[2]])
+  assert.ok(list.every((cred) => cred.source === "account"))
 })
 
-test("parseTokenInput 拒绝空值与非 JWT", () => {
-  assert.throws(() => parseTokenInput(""), /登录凭据为空/)
-  assert.throws(() => parseTokenInput("abc"), /不像 MuseWork 的 access_token/)
-  assert.throws(() => parseTokenInput(JSON.stringify({ access_token: "one.two" })), /没有 access_token/)
+test("accounts.json 用 localScopeId 定位；跨目录/旧布局的已登出账号都排除", (t) => {
+  const home = tempHome(t)
+  const portable = path.join(home, ".musa")
+  const appData = path.join(home, "appdata")
+  const keepId = "10000000001"
+  const outId = "10000000002"
+  fs.mkdirSync(portable, { recursive: true })
+  fs.writeFileSync(path.join(portable, "accounts.json"), JSON.stringify({
+    accounts: [
+      { accountId: keepId, localScopeId: "scope-keep" },
+      { accountId: outId, localScopeId: "scope-out", signedOutAt: Date.now() },
+    ],
+  }))
+  fs.writeFileSync(path.join(portable, "active-account.json"), JSON.stringify({ localScopeId: "scope-out" }))
+  for (const [root, scope, uid] of [
+    [portable, "scope-keep", keepId],
+    [path.join(appData, "MuseWork"), "scope-out", outId],
+  ]) {
+    const dir = path.join(root, "users", localUserDirName(scope))
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, "auth-token.json"), JSON.stringify({
+      access_token: jwt({ user_id: uid, exp: Math.floor(Date.now() / 1000) + 3600 }),
+      credential_session: { loggedIn: true },
+    }))
+  }
+  fs.writeFileSync(path.join(portable, "auth-token.json"), JSON.stringify({
+    access_token: jwt({ user_id: outId, exp: Math.floor(Date.now() / 1000) + 3600 }),
+  }))
+
+  const list = readLocalAccounts({
+    MAGPIE_MUSEWORK_USER_HOME: home,
+    APPDATA: appData,
+    LOCALAPPDATA: "",
+  }, "win32")
+  assert.deepEqual(list.map((cred) => cred.accountId), [keepId])
+})
+
+test("readLocalAccounts 同时扫描 .musa 与平台数据目录", (t) => {
+  const home = tempHome(t)
+  const appData = path.join(home, "appdata")
+  const portable = path.join(home, ".musa")
+  const standard = path.join(appData, "MuseWork")
+  for (const [root, uid] of [[portable, "10000000001"], [standard, "10000000002"]]) {
+    const dir = path.join(root, "users", localUserDirName(uid))
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, "auth-token.json"), JSON.stringify({
+      access_token: jwt({ user_id: uid, exp: Math.floor(Date.now() / 1000) + 3600 }),
+      credential_session: { loggedIn: true },
+    }))
+  }
+  const list = readLocalAccounts({
+    MAGPIE_MUSEWORK_USER_HOME: home,
+    APPDATA: appData,
+    LOCALAPPDATA: "",
+  }, "win32")
+  assert.equal(list.length, 2)
+  assert.equal(new Set(list.map((cred) => cred.accountId)).size, 2)
 })
 
 test("续期拒绝 cookie 分隔符，保留合法不透明 token", async () => {
@@ -191,7 +274,7 @@ test("maskPhone / accountNameOf", () => {
 test("successPayload 把资料映射成 magpie 登录态", () => {
   const payload = successPayload(
     { id: "10000000001", email: "user@example.com", nickname: "user1" },
-    { access: TOKEN, refresh: "r", expires: 1826223278000, source: "pasted" },
+    { access: TOKEN, refresh: "r", expires: 1826223278000, source: "active" },
   )
   assert.equal(payload.type, "success")
   assert.equal(payload.access, TOKEN)
@@ -199,5 +282,5 @@ test("successPayload 把资料映射成 magpie 登录态", () => {
   assert.equal(payload.accountId, "user@example.com")
   assert.equal(payload.uid, "10000000001")
   assert.equal(payload.metadata.email, "user@example.com")
-  assert.equal(payload.metadata.source, "pasted")
+  assert.equal(payload.metadata.source, "active")
 })

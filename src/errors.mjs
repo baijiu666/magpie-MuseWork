@@ -156,9 +156,11 @@ export function httpError(status, body, prefix = "MuseWork") {
     ? info.message
     : typeof info.error === "string" && info.error
       ? info.error
-      : typeof body === "string" && body.trim()
-        ? body.trim().slice(0, 4096)
-        : `HTTP ${status}`
+      : typeof info.error?.message === "string" && info.error.message
+        ? info.error.message
+        : typeof body === "string" && body.trim()
+          ? body.trim().slice(0, 4096)
+          : `HTTP ${status}`
   const error = businessError(code, message, { status, prefix })
   // 端点 404（API 改路径）不是「模型不存在」；404 会让宿主只搁置模型，改成上游故障。
   if (error.status === 404 && !/MODEL_NOT_FOUND|NO_SUCH_MODEL|MODEL_UNAVAILABLE/i.test(code)) error.status = 502

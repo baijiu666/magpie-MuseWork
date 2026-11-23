@@ -52,6 +52,9 @@ test("httpError：保留 422 与有界的纯文本诊断", () => {
   assert.equal(errorCode(invalid), "invalid_request")
   const plain = httpError(502, "upstream unavailable")
   assert.match(plain.message, /upstream unavailable/)
+  const openai = httpError(500, { error: { message: "boom" } })
+  assert.match(openai.message, /boom/)
+  assert.equal(errorCode(openai), "upstream_unavailable")
 })
 
 test("signInHeaders：鉴权问题不标 kept，套餐/权限 403 才标", () => {

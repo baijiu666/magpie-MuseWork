@@ -9,6 +9,7 @@
 //   GET /api/v1/agents?specialty=all → agents[].channels[].channel_id
 // 免费账号的 quota.max_concurrent_tasks = 1（subscription）。
 
+import { raceAbort } from "./async.mjs"
 import { API_BASE, BASE, FALLBACK_MODELS, PATHS, PROVIDER, SDK } from "./constants.mjs"
 import { httpError, upstreamError } from "./errors.mjs"
 import { authHeaders, requestJson, unwrap } from "./http.mjs"
@@ -144,6 +145,7 @@ export function modelsResponse(entries) {
 const agentCache = new Map()
 const agentPending = new Map()
 const AGENT_TTL = 5 * 60_000
+let agentGeneration = 0
 
 export async function resolveAgentChannel(fetchImpl, { token, device, signal, cacheKey = "" } = {}) {
   const key = cacheKey || String(token || "").slice(-24)
@@ -151,7 +153,8 @@ export async function resolveAgentChannel(fetchImpl, { token, device, signal, ca
   if (hit && Date.now() - hit.at < AGENT_TTL) return hit.value
   // single-flight：并发请求共用同一个 GET /agents，不再各打一次。
   const pending = agentPending.get(key)
-  if (pending) return pending
+  if (pending) return raceAbort(pending, signal)
+  const generation = agentGeneration
 
   const task = (async () => {
     const url = new URL(PATHS.agents, BASE)
@@ -159,7 +162,6 @@ export async function resolveAgentChannel(fetchImpl, { token, device, signal, ca
     const { response, body } = await requestJson(fetchImpl, url.toString(), {
       method: "GET",
       headers: authHeaders(token, device),
-      signal,
       timeoutMs: 20_000,
       maxBytes: 4 * 1024 * 1024,
     })
@@ -178,17 +180,20 @@ export async function resolveAgentChannel(fetchImpl, { token, device, signal, ca
     const agentId = String(agent.agent_id || "")
     if (!agentId) throw upstreamError("MuseWork 智能体缺少 agent_id", 502, { internal: true })
     const value = { agentId, channelId: String(channel.channel_id) }
-    agentCache.set(key, { at: Date.now(), value })
-    if (agentCache.size > 64) agentCache.delete(agentCache.keys().next().value)
+    if (generation === agentGeneration) {
+      agentCache.set(key, { at: Date.now(), value })
+      if (agentCache.size > 64) agentCache.delete(agentCache.keys().next().value)
+    }
     return value
   })().finally(() => {
     agentPending.delete(key)
   })
   agentPending.set(key, task)
-  return task
+  return raceAbort(task, signal)
 }
 
 export function clearAgentCache() {
+  agentGeneration += 1
   agentCache.clear()
 }
 
@@ -229,9 +234,6 @@ export async function fetchBalance(fetchImpl, { token, device, signal } = {}) {
 }
 
 /** 把 body.model 归一成上游的 model_key（去掉 provider 前缀）。 */
-export function modelKeyOf(model, fallback = "") {
-  const text = String(model ?? "").trim()
-  if (!text) return fallback
-  const stripped = text.replace(/^[^/]+\//u, "")
-  return stripped || fallback
+export function modelKeyOf(model) {
+  return String(model ?? "").trim().replace(/^[^/]+\//u, "")
 }

@@ -8,6 +8,12 @@ export const PROVIDER = "musework"
 export const PROVIDER_NAME = "MuseWork"
 export const SDK = "@ai-sdk/openai-compatible"
 
+// 登录入口文案：脚本和测试共用，改名时不会悄悄失配。
+export const LOGIN_LABELS = Object.freeze({
+  browser: "浏览器登录",
+  local: "从本机导入",
+})
+
 // 客户端默认域（main.cjs 的 deployment.serverUrl）。
 export const BASE = "https://museai.im"
 export const API_BASE = `${BASE}/api/v1`

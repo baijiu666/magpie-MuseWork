@@ -2,11 +2,13 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import {
+  clearAgentCache,
   fetchCatalog,
   modelEntry,
   modelKeyOf,
   modelMapOf,
   modelsResponse,
+  resolveAgentChannel,
   staticModels,
 } from "../src/catalog.mjs"
 
@@ -79,8 +81,31 @@ test("modelsResponse 是 OpenAI /v1/models 形状", async () => {
 test("modelKeyOf 去掉 provider 前缀", () => {
   assert.equal(modelKeyOf("musework/deepseek-v4-1-flash"), "deepseek-v4-1-flash")
   assert.equal(modelKeyOf("deepseek-v4-1-flash"), "deepseek-v4-1-flash")
-  assert.equal(modelKeyOf("", "fallback"), "fallback")
-  assert.equal(modelKeyOf(undefined, "fallback"), "fallback")
+  assert.equal(modelKeyOf(""), "")
+  assert.equal(modelKeyOf(undefined), "")
+})
+
+test("agent single-flight 不因一个调用方取消而拖垮其他调用方", async () => {
+  clearAgentCache()
+  let calls = 0
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const impl = async () => {
+    calls += 1
+    await gate
+    return new Response(JSON.stringify({
+      data: { agents: [{ agent_id: "a", agent_status: "active", channels: [{ channel_id: "c", channel_type: "web" }] }] },
+    }), { status: 200 })
+  }
+  const controller = new AbortController()
+  const first = resolveAgentChannel(impl, { token: "token", cacheKey: "same", signal: controller.signal })
+  const second = resolveAgentChannel(impl, { token: "token", cacheKey: "same" })
+  await new Promise((resolve) => setImmediate(resolve))
+  controller.abort(new Error("cancel-one"))
+  release()
+  await assert.rejects(first, /cancel-one/)
+  assert.deepEqual(await second, { agentId: "a", channelId: "c" })
+  assert.equal(calls, 1)
 })
 
 test("fetchCatalog 过滤 available:false 的模型（会被服务端静默降级）", async () => {

@@ -31,10 +31,16 @@ function textOf(value) {
   return typeof value === "string" ? value : ""
 }
 
-/** 同一个工具调用的 start/content/end 用同一个 key。 */
-function toolKeyOf(data) {
+/** 同一个工具调用的 start/content/end 可用组件 id 或 group id 任一匹配。 */
+function toolKeysOf(data) {
   const payload = data?.payload && typeof data.payload === "object" ? data.payload : {}
-  return String(data?.id || payload.tool_call_group_id || "")
+  return [...new Set([data?.id, payload.tool_call_group_id].map((value) => String(value || "")).filter(Boolean))]
+}
+
+function toolTextOf(value) {
+  if (typeof value === "string") return value
+  if (value == null) return ""
+  try { return JSON.stringify(value) } catch { return "" }
 }
 
 export class MuseTranslator {
@@ -49,7 +55,6 @@ export class MuseTranslator {
     this.finished = false
     this.ended = false
     this.finishReason = ""
-    this.contentChars = 0
     // 每条 reply 组件是否收到过增量（component.end 兜底按组件判断，不能看整轮）。
     this.replyIds = new Set()
     this.activeReplyId = ""
@@ -98,27 +103,45 @@ export class MuseTranslator {
   toolStart(data, out) {
     const payload = data?.payload && typeof data.payload === "object" ? data.payload : {}
     const name = textOf(payload.tool_name) || "tool"
-    const key = toolKeyOf(data) || `${name}#${this.toolCallCount}`
-    const id = textOf(payload.tool_call_group_id) || key
+    const keys = toolKeysOf(data)
+    const key = keys[0] || `${name}#${this.toolCallCount}`
     const index = this.toolCallCount
     this.toolCallCount += 1
-    this.toolCalls.set(key, { index, id, name, args: "" })
+    const group = textOf(payload.tool_call_group_id)
+    const baseId = group || String(data?.id || "") || key
+    // 同一 group 可能包含多个工具调用：首个沿用 group id，后续追加索引避免重复。
+    const id = this.toolCalls.has(baseId) ? `${baseId}#${index}` : baseId
+    const entry = { index, id, name, args: "" }
+    for (const alias of keys.length ? keys : [key]) this.toolCalls.set(alias, entry)
     this.start(out)
     out.push(this.delta({ tool_calls: [{ index, id, type: "function", function: { name, arguments: "" } }] }))
   }
 
-  /** 工具参数是流式 JSON 片段（payload.content）。 */
+  toolEntryOf(data) {
+    const keys = toolKeysOf(data)
+    for (const key of keys) {
+      const entry = this.toolCalls.get(key)
+      if (entry) return { entry, keys }
+    }
+    return null
+  }
+
+  /** 工具参数是流式 JSON 片段（payload.content）；对象参数直接序列化后透传。 */
   toolContent(data, out) {
-    const entry = this.toolCalls.get(toolKeyOf(data))
-    const text = textOf(data?.payload?.content)
-    if (!entry || !text) return
-    entry.args += text
-    out.push(this.delta({ tool_calls: [{ index: entry.index, function: { arguments: text } }] }))
+    const found = this.toolEntryOf(data)
+    const text = toolTextOf(data?.payload?.content)
+    if (!found || !text) return
+    found.entry.args += text
+    out.push(this.delta({ tool_calls: [{ index: found.entry.index, function: { arguments: text } }] }))
   }
 
   /** 工具执行结束；payload.response 是服务端已经拿到的结果，OpenAI tool_calls 不带 result。 */
   toolEnd(data) {
-    this.toolCalls.delete(toolKeyOf(data))
+    const found = this.toolEntryOf(data)
+    if (!found) return
+    for (const key of found.keys) {
+      if (this.toolCalls.get(key) === found.entry) this.toolCalls.delete(key)
+    }
   }
 
   /** 喂一段字节解码后的文本，返回已经转好的 OpenAI 帧。 */
@@ -203,7 +226,6 @@ export class MuseTranslator {
         const text = textOf(payload.content_delta) || textOf(payload.content) || textOf(payload.delta)
         if (text) {
           this.start(out)
-          this.contentChars += text.length
           this.activeReplyId = String(data?.id || "")
           this.replyIds.add(this.activeReplyId)
           out.push(this.delta({ content: text }))
@@ -229,7 +251,6 @@ export class MuseTranslator {
         const replyId = String(data?.id || "")
         if (full && !this.replyIds.has(replyId) && !this.replyIds.has(this.activeReplyId)) {
           this.start(out)
-          this.contentChars += full.length
           this.replyIds.add(replyId)
           out.push(this.delta({ content: full }))
         }

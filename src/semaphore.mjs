@@ -7,13 +7,11 @@
 // CONCURRENT_SESSION_LIMIT_EXCEEDED（HTTP 200 + SSE error 帧）。
 // 这个闸门保证同一个账号同时只有一个 turn 在飞，多出来的请求排队。
 
+import { abortError } from "./async.mjs"
+
 function normalizeLimit(value) {
   const n = Number(value)
   return Number.isInteger(n) && n > 0 ? Math.min(n, 1000) : 1
-}
-
-function abortError() {
-  return Object.assign(new Error("请求已取消"), { name: "AbortError" })
 }
 
 export function createLimiter(initial = 1) {
@@ -34,7 +32,6 @@ export function createLimiter(initial = 1) {
   function pump() {
     while (active < limit && waiters.length) {
       const waiter = waiters.shift()
-      if (waiter.aborted) continue
       active += 1
       waiter.grant()
     }
