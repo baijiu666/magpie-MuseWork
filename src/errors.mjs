@@ -63,11 +63,11 @@ export function upstreamStatus(code, status = 0) {
     if (/CONCURRENT|CONFLICT|ALREADY_EXISTS/.test(key)) return 409
     if (/TOO_MANY_REQUESTS|RATE_LIMIT|RATE_LIMITED|THROTTL/.test(key)) return 429
     if (/TIMEOUT|DEADLINE_EXCEEDED/.test(key)) return 504
-    if (/BAD_REQUEST|INVALID_ARGUMENT|INVALID_REQUEST|VALIDATION|AUDIT|CONTENT/.test(key)) return 400
+    if (/BAD_REQUEST|INVALID_ARGUMENT|INVALID_REQUEST|VALIDATION|AUDIT|CONTENT/.test(key)) return declared === 422 ? 422 : 400
     if (/INTERNAL|UNAVAILABLE|SERVICE_ERROR|SERVER_ERROR/.test(key)) return 503
   }
   if (declared === 400 || declared === 401 || declared === 402 || declared === 403 ||
-      declared === 404 || declared === 409 || declared === 429 || declared === 504) return declared
+      declared === 404 || declared === 409 || declared === 422 || declared === 429 || declared === 504) return declared
   if (declared >= 500) return 503
   return 502
 }
@@ -78,7 +78,7 @@ export function errorCode(error) {
   if (error?.internal) return CODES.internalError
   if (error?.idle) return CODES.upstreamTimeout
   const status = Number(error?.status) || 0
-  if (status === 400) return CODES.invalidRequest
+  if (status === 400 || status === 422) return CODES.invalidRequest
   if (status === 401) return CODES.sessionExpired
   if (status === 402) return CODES.quotaExhausted
   if (status === 403) return CODES.planRequired
@@ -138,6 +138,16 @@ export function errorResponse(message, status, code, headers = {}) {
   })
 }
 
+/** HTTP 与 SSE 共用的业务错误，避免鉴权/审核语义分叉。 */
+export function businessError(code, message, { status = 0, prefix = "MuseWork" } = {}) {
+  const error = upstreamError(`${prefix} 上游返回 ${code || status || "错误"}：${message}`, upstreamStatus(code, status), { upstreamCode: code })
+  const upper = String(code).toUpperCase()
+  if (/INVALID_TOKEN|TOKEN_EXPIRED|SESSION_EXPIRED|UNAUTHORIZED|LOGIN_REQUIRED/.test(upper)) error.sessionExpired = true
+  if (/ACCOUNT_BANNED|ACCOUNT_DISABLED/.test(upper)) error.accountDisabled = true
+  if (/AUDIT/.test(upper)) error.audit = true
+  return error
+}
+
 /** 上游 HTTP 错误体 → ApiError（保留上游原文，R7）。 */
 export function httpError(status, body, prefix = "MuseWork") {
   const info = body && typeof body === "object" ? body : {}
@@ -146,14 +156,11 @@ export function httpError(status, body, prefix = "MuseWork") {
     ? info.message
     : typeof info.error === "string" && info.error
       ? info.error
-      : `HTTP ${status}`
-  let mapped = upstreamStatus(code, status)
+      : typeof body === "string" && body.trim()
+        ? body.trim().slice(0, 4096)
+        : `HTTP ${status}`
+  const error = businessError(code, message, { status, prefix })
   // 端点 404（API 改路径）不是「模型不存在」；404 会让宿主只搁置模型，改成上游故障。
-  if (mapped === 404 && !/MODEL_NOT_FOUND|NO_SUCH_MODEL|MODEL_UNAVAILABLE/i.test(code)) mapped = 502
-  const error = upstreamError(`${prefix} 上游返回 ${code || status}：${message}`, mapped, { upstreamCode: code })
-  const upper = code.toUpperCase()
-  if (/INVALID_TOKEN|TOKEN_EXPIRED|SESSION_EXPIRED|UNAUTHORIZED|LOGIN_REQUIRED/.test(upper)) error.sessionExpired = true
-  if (/ACCOUNT_BANNED|ACCOUNT_DISABLED/.test(upper)) error.accountDisabled = true
-  if (/AUDIT/.test(upper)) error.audit = true
+  if (error.status === 404 && !/MODEL_NOT_FOUND|NO_SUCH_MODEL|MODEL_UNAVAILABLE/i.test(code)) error.status = 502
   return error
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { MuseTranslator, foldFrames } from "../src/translate.mjs"
+import { MuseTranslator } from "../src/translate.mjs"
 
 function sse(event, data, id = 1) {
   return `id:${id}\nevent:${event}\ndata:${JSON.stringify(data)}\n\n`
@@ -38,16 +38,17 @@ test("tool_call 直接输出标准 tool_calls", () => {
   assert.doesNotMatch(joined, /reasoning_content/)
 })
 
-test("tool_calls 折叠时进 message.tool_calls", () => {
-  const translator = new MuseTranslator("m")
-  const frames = toolCallFrames(translator)
+test("collect 模式直接累积工具调用，已执行工具不伪装成待客户端执行", () => {
+  const translator = new MuseTranslator("m", { collect: true })
+  toolCallFrames(translator)
 
-  const folded = foldFrames(frames, "m")
+  const folded = translator.toCompletion()
   const calls = folded.choices[0].message.tool_calls
   assert.equal(calls.length, 1)
   assert.equal(calls[0].id, "call-1")
   assert.equal(calls[0].function.name, "web_search")
   assert.equal(calls[0].function.arguments, '{"type":"info","time":"day"}')
+  assert.equal(folded.choices[0].finish_reason, "stop")
 })
 
 test("reply 流：role → content → finish → [DONE]", () => {
@@ -147,8 +148,8 @@ test("component.end 没有增量时用完整 content 兜底", () => {
   assert.match(frames.join(""), /"content":"完整回答"/)
 })
 
-test("foldFrames 折叠成非流式 chat.completion", () => {
-  const translator = new MuseTranslator("deepseek-v4-1-flash")
+test("非流式直接累积正文与思考", () => {
+  const translator = new MuseTranslator("deepseek-v4-1-flash", { collect: true })
   const frames = []
   frames.push(...translator.push(sse("component.content", {
     component_type: "reply", id: "r1", payload: { content_delta: "你" },
@@ -160,12 +161,45 @@ test("foldFrames 折叠成非流式 chat.completion", () => {
     component_type: "reply", id: "r1", payload: { content_delta: "好" },
   }, 3)))
   frames.push(...translator.push(sse("session.idle", { session_id: "s1" }, 4)))
-  const folded = foldFrames(frames, "deepseek-v4-1-flash")
+  const folded = translator.toCompletion()
   assert.equal(folded.object, "chat.completion")
   assert.equal(folded.model, "deepseek-v4-1-flash")
   assert.equal(folded.choices[0].message.content, "你好")
   assert.equal(folded.choices[0].message.reasoning_content, "思考")
   assert.equal(folded.choices[0].finish_reason, "stop")
+})
+
+test("无 id 的 component.end 不重复已经发出的 reply 增量", () => {
+  for (const collect of [false, true]) {
+    const translator = new MuseTranslator("m", { collect })
+    translator.push(sse("component.content", {
+      component_type: "reply", id: "r1", payload: { content_delta: "你好" },
+    }))
+    translator.push(sse("component.end", {
+      component_type: "reply", payload: { content: "你好" },
+    }))
+    translator.push(sse("session.idle", {}))
+    if (collect) assert.equal(translator.toCompletion().choices[0].message.content, "你好")
+    else assert.equal(translator.finish().join("").match(/你好/gu)?.length || 0, 0)
+  }
+})
+
+test("session.idle 前 EOF 是断流，不是成功的 stop/[DONE]", () => {
+  const translator = new MuseTranslator("m")
+  translator.push(sse("component.content", {
+    component_type: "reply", id: "r1", payload: { content_delta: "半截回答" },
+  }))
+  assert.throws(() => translator.finish(), /session\.idle 前中断/)
+  assert.equal(translator.done, true)
+
+  const empty = new MuseTranslator("m")
+  assert.throws(() => empty.finish(), /session\.idle 前中断/)
+})
+
+test("EOF 会冲刷没有末尾空行的错误事件", () => {
+  const translator = new MuseTranslator("m")
+  translator.push(`event:error\ndata:${JSON.stringify({ code: "BAD_REQUEST", message: "bad" })}`)
+  assert.throws(() => translator.finish(), /BAD_REQUEST/)
 })
 
 test("分片到达也能正确解析（半行缓冲）", () => {

@@ -244,13 +244,20 @@ async function pumpStream({ reader, translator, onFrames, onError }) {
     const { done, value } = await reader.read()
     if (done) {
       onFrames(translator.push(decoder.decode()))
-      onFrames(translator.finish())
       break
     }
     try {
       onFrames(translator.push(decoder.decode(value, { stream: true })))
     } catch (error) {
       if (onError?.(error)) break
+      throw error
+    }
+  }
+  if (!translator.done) {
+    try {
+      onFrames(translator.finish())
+    } catch (error) {
+      if (onError?.(error)) return
       throw error
     }
   }
@@ -383,16 +390,19 @@ export async function museChat({
   // ── 流式：先开回合，HTTP 层错误保留状态码 ──
   // 本轮内部取消源：客户端取消响应流时用它 abort 上游 fetch，
   // 否则上游智能体会继续跑完并扣积分（实测「中断也扣」）。
-  let turnController = new AbortController()
+  // 整轮共用一个取消源：重试时不能换成一个没接到客户端取消的新控制器。
+  const turnController = new AbortController()
   const turnSignal = () => (signal ? AbortSignal.any([signal, turnController.signal]) : turnController.signal)
   let cancelled = false
   let activeReader = null
 
   const openTurnWithRetry = async (attempt = 1, activeSignal = turnSignal()) => {
     try {
+      if (cancelled) turnController.abort(new Error("客户端已取消"))
+      activeSignal.throwIfAborted()
       return await openTurn(activeSignal)
     } catch (error) {
-      if (isConcurrencyLimit(error) && attempt < MAX_ATTEMPTS && !activeSignal?.aborted) {
+      if (isConcurrencyLimit(error) && attempt < MAX_ATTEMPTS && !cancelled && !activeSignal?.aborted) {
         await sleep(1000 * attempt, activeSignal)
         return openTurnWithRetry(attempt + 1, activeSignal)
       }
@@ -418,6 +428,7 @@ export async function museChat({
   const streamBody = new ReadableStream({
     async start(controller) {
       const emit = (frames) => {
+        if (cancelled) return
         for (const frame of frames) controller.enqueue(encoder.encode(frame))
       }
 
@@ -436,7 +447,7 @@ export async function museChat({
               onFrames: emit,
               onError: (error) => {
                 // 还没往外发过任何帧 → 可以安全重试；已经发过正文就如实报错。
-                if (isConcurrencyLimit(error) && !translator.started && attempt < MAX_ATTEMPTS && !turnSignal().aborted) {
+                if (isConcurrencyLimit(error) && attempt < MAX_ATTEMPTS && !signal?.aborted) {
                   retry = true
                   return true
                 }
@@ -451,8 +462,8 @@ export async function museChat({
 
           if (!retry) break
           attempt += 1
-          // 新一轮用新的取消源；sleep 期间客户端取消要能立刻退出。
-          turnController = new AbortController()
+          // 重试前后都检查取消，删除会话期间取消也不能再开新会话。
+          if (cancelled) break
           await sleep(1000 * (attempt - 1), turnSignal())
           if (cancelled) break
           current = await openTurnWithRetry(attempt)
@@ -479,11 +490,10 @@ export async function museChat({
       }
     },
     cancel() {
-      // 客户端取消：abort 上游 fetch + 取消 reader；会话由 start() 的 finally 统一删。
+      // 取消立即返回；后台删完旧会话后才释放账号槽位，不阻塞客户端退出。
       cancelled = true
-      try { activeReader?.cancel?.() } catch {}
       try { turnController.abort(new Error("客户端已取消")) } catch {}
-      close()
+      try { activeReader?.cancel?.().catch(() => {}) } catch {}
     },
   })
 

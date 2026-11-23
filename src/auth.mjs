@@ -36,6 +36,7 @@ export function userIdOf(token) {
   for (const key of ["user_id", "sub", "uid"]) {
     const value = payload?.[key]
     if (typeof value === "string" && value.trim()) return value.trim()
+    if (typeof value === "number" && Number.isFinite(value)) return String(value)
   }
   return ""
 }
@@ -68,14 +69,17 @@ export function normalizeCredential(value, {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
   const access = typeof parsed.access_token === "string" ? parsed.access_token.trim() : ""
   if (!access) return null
-  if (requireJwt && !access.includes(".")) return null
+  if (requireJwt && (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u.test(access) || !jwtPayload(access))) return null
   const session = parsed.credential_session
   if (checkSession && session && typeof session === "object" && session.loggedIn === false) return null
   const expiresAt = Number(parsed.expires_at)
+  const expires = Number.isFinite(expiresAt) && expiresAt > 0
+    ? (expiresAt < 1e12 ? expiresAt * 1000 : expiresAt)
+    : tokenExpiresAt(access)
   return {
     access,
     refresh: typeof parsed.refresh_token === "string" ? parsed.refresh_token.trim() : "",
-    expires: Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : tokenExpiresAt(access),
+    expires,
     accountId: String(accountId || "").trim() || userIdOf(access),
     source,
   }
@@ -105,7 +109,7 @@ export function readLocalAccounts(env = process.env) {
   }
   const push = (cred) => {
     if (!cred) return
-    const key = cred.accountId || cred.access.slice(-24)
+    const key = cred.accountId || cred.access
     if (seen.has(key)) return
     seen.add(key)
     out.push(cred)
@@ -142,7 +146,7 @@ export function parseTokenInput(raw) {
   if (text.startsWith("{")) {
     let json = null
     try { json = JSON.parse(text) } catch { json = null }
-    const cred = normalizeCredential(json, { source: "pasted-json", checkSession: true })
+    const cred = normalizeCredential(json, { source: "pasted-json", requireJwt: true, checkSession: true })
     if (!cred) throw upstreamError("粘贴的 auth-token.json 里没有 access_token", 400, { code: "invalid_request" })
     return cred
   }
@@ -172,8 +176,11 @@ export async function fetchSelf(fetchImpl, token, device, { signal, timeoutMs } 
 
 /** 续期：POST /api/v1/auth/tokens/refresh */
 export async function refreshAccess(fetchImpl, refreshToken, device, { signal, timeoutMs = 30_000 } = {}) {
-  const token = String(refreshToken ?? "").trim()
+  const token = String(refreshToken ?? "").trim().replace(/^"|"$/gu, "")
   if (!token) throw upstreamError("没有 refresh_token，无法续期", 401, { code: "session_expired" })
+  if (!/^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+$/u.test(token)) {
+    throw upstreamError("refresh_token 含有非法字符，请重新登录", 401, { code: "session_expired" })
+  }
 
   const { response, body } = await requestJson(fetchImpl, `${BASE}${PATHS.refresh}`, {
     method: "POST",

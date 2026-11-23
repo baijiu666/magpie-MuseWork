@@ -17,7 +17,7 @@
 // 流式 payload.content → function.arguments。注意：工具是**服务端执行**的，
 // payload.response 才是结果，OpenAI tool_calls 不带 result。
 
-import { upstreamError, upstreamStatus } from "./errors.mjs"
+import { businessError, upstreamError } from "./errors.mjs"
 
 const KNOWN_FINISH = new Set(["stop", "length", "tool_calls", "content_filter", "function_call"])
 
@@ -47,10 +47,12 @@ export class MuseTranslator {
     this.dataLines = []
     this.started = false
     this.finished = false
+    this.ended = false
     this.finishReason = ""
     this.contentChars = 0
     // 每条 reply 组件是否收到过增量（component.end 兜底按组件判断，不能看整轮）。
     this.replyIds = new Set()
+    this.activeReplyId = ""
     // 上游工具调用（web_search / 画图 / 文件…）直接透传成标准 OpenAI tool_calls。
     this.toolCalls = new Map()
     this.toolCallCount = 0
@@ -134,7 +136,7 @@ export class MuseTranslator {
     return out
   }
 
-  /** 上游断流/结束时收尾（幂等）。 */
+  /** 上游断流时只冲刷完整事件，不把半截回答当成成功结束。 */
   finish() {
     const out = []
     if (this.finished) return out
@@ -143,6 +145,10 @@ export class MuseTranslator {
       this.buffer = ""
     }
     this.dispatch(out)
+    if (!this.ended) {
+      this.finished = true
+      throw upstreamError("MuseWork 响应流在 session.idle 前中断", 502)
+    }
     this.finalize(out)
     return out
   }
@@ -178,17 +184,14 @@ export class MuseTranslator {
       this.finished = true
       const code = typeof data?.code === "string" ? data.code : ""
       const message = typeof data?.message === "string" && data.message ? data.message : "上游错误"
-      const status = upstreamStatus(code)
-      const error = upstreamError(`MuseWork 上游返回 ${code || "错误"}：${message}`, status, { upstreamCode: code })
-      const upper = code.toUpperCase()
-      if (/INVALID_TOKEN|TOKEN_EXPIRED|SESSION_EXPIRED|UNAUTHORIZED|LOGIN_REQUIRED/.test(upper)) error.sessionExpired = true
-      if (/ACCOUNT_BANNED|ACCOUNT_DISABLED/.test(upper)) error.accountDisabled = true
-      if (/AUDIT/.test(upper)) error.audit = true
-      throw error
+      throw businessError(code, message)
     }
 
     if (event === "component.start") {
-      if (data?.component_type === "reply") this.start(out)
+      if (data?.component_type === "reply") {
+        this.activeReplyId = String(data?.id || "")
+        this.start(out)
+      }
       else if (data?.component_type === "tool_call") this.toolStart(data, out)
       return
     }
@@ -201,7 +204,8 @@ export class MuseTranslator {
         if (text) {
           this.start(out)
           this.contentChars += text.length
-          this.replyIds.add(String(data?.id || ""))
+          this.activeReplyId = String(data?.id || "")
+          this.replyIds.add(this.activeReplyId)
           out.push(this.delta({ content: text }))
         }
       } else if (type === "reasoning") {
@@ -223,7 +227,7 @@ export class MuseTranslator {
         // component.end 的 payload.content 是完整正文；如果前面没收到增量，补一帧。
         const full = textOf(data?.payload?.content)
         const replyId = String(data?.id || "")
-        if (full && !this.replyIds.has(replyId)) {
+        if (full && !this.replyIds.has(replyId) && !this.replyIds.has(this.activeReplyId)) {
           this.start(out)
           this.contentChars += full.length
           this.replyIds.add(replyId)
@@ -235,7 +239,7 @@ export class MuseTranslator {
       return
     }
 
-    if (event === "session.idle") { this.finalize(out); return }
+    if (event === "session.idle") { this.ended = true; this.finalize(out); return }
     // user.content / turn.start / turn.end / 其他：忽略
   }
 
@@ -243,8 +247,8 @@ export class MuseTranslator {
     if (this.finished) return out
     this.finished = true
     this.start(out)
-    // 只有工具调用、没有正文时，按 OpenAI 约定收尾成 tool_calls。
-    const finish = this.finishReason || (this.contentChars > 0 ? "stop" : this.toolCallCount > 0 ? "tool_calls" : "stop")
+    // 上游工具已在服务端执行，不能让客户端误以为还要回传工具结果。
+    const finish = this.finishReason || "stop"
     out.push(this.frame({
       id: this.id,
       object: "chat.completion.chunk",
@@ -265,7 +269,7 @@ export class MuseTranslator {
         .sort(([a], [b]) => a - b)
         .map(([, value]) => value)
     }
-    const finish = this.finishReason || (this.acc.content ? "stop" : this.toolCallCount > 0 ? "tool_calls" : "stop")
+    const finish = this.finishReason || "stop"
     return {
       id: this.id,
       object: "chat.completion",
@@ -277,55 +281,6 @@ export class MuseTranslator {
 
   get done() {
     return this.finished
-  }
-}
-
-/** 非流式：把同一套帧折叠成一个 chat.completion 对象。 */
-export function foldFrames(frames, model = "") {
-  let id = ""
-  let created = 0
-  let resolvedModel = model
-  let content = ""
-  let reasoning = ""
-  let finish = "stop"
-  const toolCalls = new Map()
-  for (const raw of frames) {
-    const line = String(raw).trim()
-    if (!line.startsWith("data:")) continue
-    const payload = line.slice(5).trim()
-    if (payload === "[DONE]") continue
-    let frame
-    try { frame = JSON.parse(payload) } catch { continue }
-    id ||= typeof frame.id === "string" ? frame.id : ""
-    created ||= Number(frame.created) || 0
-    resolvedModel ||= typeof frame.model === "string" ? frame.model : ""
-    const choice = frame.choices?.[0]
-    if (!choice) continue
-    const delta = choice.delta || {}
-    if (typeof delta.content === "string") content += delta.content
-    if (typeof delta.reasoning_content === "string") reasoning += delta.reasoning_content
-    for (const call of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
-      const index = Number.isInteger(call?.index) ? call.index : toolCalls.size
-      const item = toolCalls.get(index) || { id: "", type: "function", function: { name: "", arguments: "" } }
-      if (typeof call?.id === "string" && call.id) item.id = call.id
-      if (typeof call?.function?.name === "string" && call.function.name) item.function.name = call.function.name
-      if (typeof call?.function?.arguments === "string") item.function.arguments += call.function.arguments
-      toolCalls.set(index, item)
-    }
-    if (typeof choice.finish_reason === "string" && choice.finish_reason) finish = choice.finish_reason
-  }
-  const message = { role: "assistant", content: content || "" }
-  if (reasoning) message.reasoning_content = reasoning
-  if (toolCalls.size) {
-    message.tool_calls = [...toolCalls.entries()].sort(([a], [b]) => a - b).map(([, value]) => value)
-    if (finish === "stop" && !content) finish = "tool_calls"
-  }
-  return {
-    id: id || `chatcmpl-musework-${Math.floor(Date.now() / 1000)}`,
-    object: "chat.completion",
-    created: created || Math.floor(Date.now() / 1000),
-    model: resolvedModel,
-    choices: [{ index: 0, message, finish_reason: finish }],
   }
 }
 

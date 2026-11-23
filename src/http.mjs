@@ -45,10 +45,12 @@ export function cookieValue(headers, name) {
     list = []
   }
   for (const item of list) {
-    const pair = String(item || "").split(";")[0]?.trim() || ""
-    if (!pair.startsWith(`${name}=`)) continue
-    const value = pair.slice(name.length + 1)
-    try { return decodeURIComponent(value) } catch { return value }
+    // 没有 getSetCookie 时可能拿到合并的 Set-Cookie；按 Cookie 对查找，别漏掉排在后面的值。
+    for (const match of String(item || "").matchAll(/(?:^|,)\s*([^=;,\s]+)=([^;]*)/gu)) {
+      if (match[1] !== name) continue
+      const value = match[2].trim().replace(/^"|"$/gu, "")
+      try { return decodeURIComponent(value) } catch { return value }
+    }
   }
   return ""
 }

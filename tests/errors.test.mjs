@@ -46,6 +46,14 @@ test("httpError：端点 404 不是模型不存在", () => {
   assert.equal(model.status, 404)
 })
 
+test("httpError：保留 422 与有界的纯文本诊断", () => {
+  const invalid = httpError(422, { code: "VALIDATION_FAILED", message: "invalid" })
+  assert.equal(invalid.status, 422)
+  assert.equal(errorCode(invalid), "invalid_request")
+  const plain = httpError(502, "upstream unavailable")
+  assert.match(plain.message, /upstream unavailable/)
+})
+
 test("signInHeaders：鉴权问题不标 kept，套餐/权限 403 才标", () => {
   // 有业务码：只看码。
   assert.deepEqual(signInHeaders({ status: 401, upstreamCode: "USER_INVALID_TOKEN", message: "x" }), {})

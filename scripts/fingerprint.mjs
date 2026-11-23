@@ -16,6 +16,7 @@ import { BASE, PATHS } from "../src/constants.mjs"
 import { buildContent, createSession, deleteSession, requestChat, timezoneOf } from "../src/chat.mjs"
 import { resolveAgentChannel } from "../src/catalog.mjs"
 import { loadDevice } from "../src/device.mjs"
+import { SSELines } from "../src/files.mjs"
 import { authHeaders } from "../src/http.mjs"
 
 const tokenFile = String(process.env.MAGPIE_MUSEWORK_TOKEN_FILE || "").trim()
@@ -42,7 +43,6 @@ const getAuth = async () => auth
 
 const models = process.argv.slice(2).filter((arg) => !arg.startsWith("-"))
 const idOnly = process.argv.includes("--id-only")
-const targets = models.length ? models : ["gpt-6-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna", "deepseek-v4-1-flash"]
 
 const agent = await resolveAgentChannel(fetch, { token, device, cacheKey: auth.uid })
 
@@ -68,31 +68,26 @@ async function run(model, prompt, effort = "medium") {
     })
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
-    let buffer = ""
+    const lines = new SSELines()
     let reply = ""
     let reasoning = ""
     let timing = null
     let error = null
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      let index
-      while ((index = buffer.indexOf("\n\n")) >= 0) {
-        const block = buffer.slice(0, index)
-        buffer = buffer.slice(index + 2)
-        const event = /event:(\S+)/.exec(block)?.[1] || ""
-        const dataLine = /data:(.*)/s.exec(block)?.[1]?.trim()
-        if (!dataLine) continue
+    const consume = (events) => {
+      for (const { event, data } of events) {
+        if (!data) continue
         let json
-        try { json = JSON.parse(dataLine) } catch { continue }
+        try { json = JSON.parse(data) } catch { continue }
         if (event === "component.content" && json.component_type === "reply") reply += json.payload?.content_delta || ""
         if (event === "component.content" && json.component_type === "reasoning") reasoning += json.payload?.delta || ""
         if (event === "component.end" && json.component_type === "model_request") timing = json.payload?.model_timing || null
         if (event === "error") error = json
-        if (event === "session.idle") break
       }
-      if (error) break
+    }
+    while (!error) {
+      const { done, value } = await reader.read()
+      consume(lines.push(decoder.decode(value, { stream: !done })))
+      if (done) { consume(lines.finish()); break }
     }
     return { reply, reasoning, timing, error }
   } finally {
@@ -112,6 +107,7 @@ const PROBES = [
 console.log("=".repeat(70))
 console.log("模型目录（/api/v1/sessions/models）")
 const catalog = await plugin.provider.models({}, { auth })
+const targets = models.length ? models : Object.keys(catalog)
 for (const [id, entry] of Object.entries(catalog)) {
   console.log(`  ${id.padEnd(22)} ${String(entry.name).padEnd(24)} rate=${entry.rate ?? "-"} efforts=${Object.keys(entry.variants || {}).join("/") || "-"}`)
 }

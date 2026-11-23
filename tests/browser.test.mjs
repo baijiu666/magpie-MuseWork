@@ -1,7 +1,10 @@
 import assert from "node:assert/strict"
+import { EventEmitter } from "node:events"
+import fs from "node:fs"
+import path from "node:path"
 import test from "node:test"
 
-import { browserCandidates, findBrowser, parseMusaAuth, refreshTokenOf } from "../src/browser.mjs"
+import { browserCandidates, chromiumLogin, findBrowser, parseMusaAuth, refreshTokenOf } from "../src/browser.mjs"
 
 const ACCESS = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoiOTI3OTQ3Mjk0ODMifQ.sig"
 
@@ -32,7 +35,7 @@ test("parseMusaAuth 缺 expires_at 时用 JWT exp（没有 exp 则为 0）", () 
 })
 
 test("MAGPIE_MUSEWORK_BROWSER 覆盖候选列表", () => {
-  const candidates = browserCandidates("linux", { MAGPIE_MUSEWORK_BROWSER: "/opt/custom/chrome" }, () => "")
+  const candidates = browserCandidates("linux", { MAGPIE_MUSEWORK_BROWSER: "/opt/custom/chrome" })
   assert.equal(candidates[0], "/opt/custom/chrome")
 })
 
@@ -59,9 +62,66 @@ test("findBrowser 常见路径优先，找不到再翻注册表（可注入）",
   assert.ok(looked.includes("chrome.exe"))
 })
 
+test("常见浏览器路径命中时不查注册表", () => {
+  let registryCalls = 0
+  const found = findBrowser(
+    "win32",
+    { MAGPIE_MUSEWORK_BROWSER: "C:\\custom\\chrome.exe" },
+    () => { registryCalls += 1; return "C:\\other\\browser.exe" },
+    (file) => file === "C:\\custom\\chrome.exe",
+  )
+  assert.equal(found, "C:\\custom\\chrome.exe")
+  assert.equal(registryCalls, 0)
+})
+
 test("findBrowser 返回字符串（找不到也不能抛）", () => {
   const found = findBrowser("linux", process.env, () => "", () => false)
   assert.equal(found, "")
+})
+
+test("浏览器启动失败是受控拒绝，不留下未处理 error", async () => {
+  await assert.rejects(
+    chromiumLogin({ browser: "D:\\definitely-missing-musework-browser.exe", url: "https://museai.im/chat", timeoutMs: 1000 }),
+    /ENOENT/,
+  )
+})
+
+test("CDP 无响应时取消登录会终止假浏览器并删除临时 profile", async (t) => {
+  const OriginalWebSocket = globalThis.WebSocket
+  const sockets = []
+  globalThis.WebSocket = class {
+    constructor() { sockets.push(this) }
+    close() { this.onclose?.() }
+    send() {}
+  }
+  t.after(() => { globalThis.WebSocket = OriginalWebSocket })
+  const child = new EventEmitter()
+  Object.assign(child, { pid: null, exitCode: null, signalCode: null })
+  child.kill = () => {
+    child.exitCode = 0
+    child.emit("exit", 0)
+    return true
+  }
+  let profile = ""
+  const spawnImpl = (_exe, args) => {
+    profile = args[0].slice("--user-data-dir=".length)
+    fs.writeFileSync(path.join(profile, "DevToolsActivePort"), "9222\n")
+    return child
+  }
+  const controller = new AbortController()
+  const login = chromiumLogin({
+    browser: "fake-browser", url: "https://museai.im/chat", timeoutMs: 60_000,
+    signal: controller.signal, spawnImpl, cdpTimeoutMs: 60_000,
+    fetchDebug: async () => new Response(JSON.stringify({ webSocketDebuggerUrl: "ws://fake" })),
+    sleepImpl: async (_ms, signal) => { signal?.throwIfAborted() },
+  })
+  const rejection = assert.rejects(login, /取消/)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(sockets.length, 1)
+  controller.abort(new Error("用户取消"))
+  await rejection
+  assert.equal(child.exitCode, 0)
+  assert.equal(fs.existsSync(profile), false)
 })
 
 test("refreshTokenOf 只认 museai.im 的 refresh_token", () => {

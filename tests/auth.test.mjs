@@ -12,6 +12,7 @@ import {
   parseTokenInput,
   readLocalAccounts,
   successPayload,
+  refreshAccess,
   tokenExpiresAt,
   userIdOf,
 } from "../src/auth.mjs"
@@ -54,6 +55,7 @@ test("normalizeCredential 客户端 token / 网页 localStorage 共用一套归�
   assert.equal(client.access, TOKEN)
   assert.equal(client.refresh, "r1")
   assert.equal(client.expires, 1826223278000)
+  assert.equal(normalizeCredential({ access_token: TOKEN, expires_at: 1826223278 }).expires, 1826223278000)
   assert.equal(client.accountId, "10000000001")
   assert.equal(client.source, "active")
 
@@ -64,6 +66,8 @@ test("normalizeCredential 客户端 token / 网页 localStorage 共用一套归�
 
   // 网页路径要求 JWT 形状；外部的 musa_uid 优先于 JWT 声明。
   assert.equal(normalizeCredential({ access_token: "no-dot" }, { requireJwt: true }), null)
+  assert.equal(normalizeCredential({ access_token: "one.two" }, { requireJwt: true }), null)
+  assert.equal(normalizeCredential({ access_token: "one.@@.three" }, { requireJwt: true }), null)
   const page = normalizeCredential(JSON.stringify({ access_token: TOKEN }), {
     source: "browser",
     accountId: "hint-uid",
@@ -150,6 +154,29 @@ test("parseTokenInput 认裸 token / Bearer / JSON", () => {
 test("parseTokenInput 拒绝空值与非 JWT", () => {
   assert.throws(() => parseTokenInput(""), /登录凭据为空/)
   assert.throws(() => parseTokenInput("abc"), /不像 MuseWork 的 access_token/)
+  assert.throws(() => parseTokenInput(JSON.stringify({ access_token: "one.two" })), /没有 access_token/)
+})
+
+test("续期拒绝 cookie 分隔符，保留合法不透明 token", async () => {
+  await assert.rejects(refreshAccess(async () => { throw new Error("不应发起请求") }, "bad; token", {}), /非法字符/)
+  let cookie = ""
+  await refreshAccess(async (_url, init) => {
+    cookie = new Headers(init.headers).get("cookie")
+    return new Response(JSON.stringify({ data: { access_token: TOKEN, expires_in: 3600 } }))
+  }, '"valid-token"', {})
+  assert.equal(cookie, "refresh_token=valid-token")
+})
+
+test("同后缀的无 uid token 不误删不同账号，数字 uid 可作为稳定身份", (t) => {
+  const home = tempHome(t)
+  const suffix = "same-suffix"
+  for (const [uid, token] of [["a", `opaque-a-${suffix}`], ["b", `opaque-b-${suffix}`]]) {
+    const dir = path.join(home, "users", localUserDirName(uid))
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, "auth-token.json"), JSON.stringify({ access_token: token }))
+  }
+  assert.equal(readLocalAccounts({ MAGPIE_MUSEWORK_HOME: home }).length, 2)
+  assert.equal(userIdOf(jwt({ sub: 12345 })), "12345")
 })
 
 test("maskPhone / accountNameOf", () => {

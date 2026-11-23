@@ -21,7 +21,8 @@ import { fetchBalance, fetchSubscription } from "./catalog.mjs"
 const USAGE_TTL = 60_000
 const cache = new Map()
 const pending = new Map()
-
+const generations = new Map()
+const CLEAR_ALL = Symbol("clear-all")
 function number(value) {
   const n = Number(value)
   return Number.isFinite(n) && n >= 0 ? n : 0
@@ -52,16 +53,20 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
     if (hit.subscription && typeof onSubscription === "function") onSubscription(hit.subscription)
     return hit.value
   }
-  // single-flight：并发请求共用一次 balance+subscription。
+  // 续期前后的 token 不能共用一次请求：旧 token 的 401 不能误伤新登录态。
   const inflight = pending.get(key)
-  if (inflight) return inflight
+  if (inflight?.token === token) {
+    const value = await inflight.task
+    if (inflight.subscription && typeof onSubscription === "function") onSubscription(inflight.subscription)
+    return value
+  }
 
+  const generation = (generations.get(key) || 0) + (generations.get(CLEAR_ALL) || 0)
   const task = (async () => {
     const [balance, subscription] = await Promise.all([
       fetchBalance(fetchImpl, { token, device, signal }),
       fetchSubscription(fetchImpl, { token, device, signal }).catch(() => null),
     ])
-    if (subscription && typeof onSubscription === "function") onSubscription(subscription)
 
     const total = balance.reduce((sum, item) => sum + number(item.total_credits), 0)
     const remaining = balance.reduce((sum, item) => sum + number(item.remaining_credits), 0)
@@ -96,17 +101,36 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
       ...(subscription?.plan ? { plan: subscription.plan } : {}),
       windows,
     }
-    cache.set(key, { at: Date.now(), value, subscription })
-    if (cache.size > 64) cache.delete(cache.keys().next().value)
+    return { value, subscription }
+  })()
+  const record = { token, task, subscription: null }
+  pending.set(key, record)
+  try {
+    const { value, subscription } = await task
+    record.subscription = subscription
+    if (subscription && typeof onSubscription === "function") onSubscription(subscription)
+    // 签到/主动清理之后完成的旧请求，不能把过期余额重新写回缓存。
+    if (((generations.get(key) || 0) + (generations.get(CLEAR_ALL) || 0)) === generation) {
+      cache.set(key, { at: Date.now(), value, subscription })
+      if (cache.size > 64) cache.delete(cache.keys().next().value)
+    }
     return value
-  })().finally(() => pending.delete(key))
-  pending.set(key, task)
-  return task
+  } finally {
+    if (pending.get(key) === record) pending.delete(key)
+    if (!pending.has(key) && !cache.has(key)) generations.delete(key)
+  }
 }
 
 export function clearUsageCache(accountKey = "") {
-  if (accountKey) cache.delete(String(accountKey).slice(-64))
-  else cache.clear()
+  const key = String(accountKey).slice(-64)
+  if (key) {
+    cache.delete(key)
+    generations.set(key, (generations.get(key) || 0) + 1)
+    return
+  }
+  cache.clear()
+  for (const pendingKey of pending.keys()) generations.set(pendingKey, (generations.get(pendingKey) || 0) + 1)
+  generations.set(CLEAR_ALL, (generations.get(CLEAR_ALL) || 0) + 1)
 }
 
 /** status / claim 共用的每日奖励字段。 */

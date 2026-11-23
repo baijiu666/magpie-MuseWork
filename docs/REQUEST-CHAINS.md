@@ -202,7 +202,7 @@ event:error               {"code":"BAD_REQUEST","message":"…"}   ← 出错时
 - `component.end(reply)` 的 `payload.content` 只在没有增量时兜底
 - `tool_call`：转成标准 OpenAI `tool_calls`（`tool_name` → `function.name`，流式 `payload.content` → `function.arguments`）；结果在 `payload.response`，OpenAI tool_calls 不带 result
 - `model_request` / `summary`：不往外发
-- `session.idle` → finish chunk + `data: [DONE]`
+- `session.idle` → finish chunk + `data: [DONE]`；此前 EOF 视为断流并报错
 - `error` → 错误帧 `{"error":{message,type,code,status}}`（HTTP 200 已定）
 
 ```http
@@ -249,7 +249,7 @@ GET /api/v1/daily-rewards/status
   "next_claim_at":1794758400000,"reward_steps":[50,100,150,200,300]},"result":"ok"}
 ```
 
-可领 → 
+可领 →
 
 ```http
 POST /api/v1/daily-rewards/claim
@@ -283,7 +283,7 @@ Content-Type: application/json
 | `CONCURRENT_SESSION_LIMIT_EXCEEDED`（HTTP 200 + SSE error） | **每账号一个**闸门（`src/semaphore.mjs`，按 `cacheKeyOf(auth)` 分桶，limit = `max_concurrent_sessions`）；账号间互不排队。还没发正文时 1s/2s 退避重试，最多 3 次 |
 | `401` / `USER_INVALID_TOKEN` | 标记 `session_expired`，宿主换号或要求重登 |
 | 5xx / 超时 | 原样透传（502/503/504），宿主换号 |
-| 客户端 abort | abort 本轮上游 fetch、取消上游流、删会话、释放闸门 |
+| 客户端 abort | 立即 abort 上游 fetch、取消上游流；后台删会话完成后才释放账号闸门；取消后不再重试 |
 
 ## 10. 测试脚本额外用的请求
 

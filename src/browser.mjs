@@ -14,7 +14,18 @@ import { join } from "node:path"
 
 import { normalizeCredential, refreshAccess } from "./auth.mjs"
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const sleep = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) { reject(signal.reason); return }
+  const timer = setTimeout(() => {
+    signal?.removeEventListener?.("abort", onAbort)
+    resolve()
+  }, ms)
+  const onAbort = () => {
+    clearTimeout(timer)
+    reject(signal.reason)
+  }
+  signal?.addEventListener?.("abort", onAbort, { once: true })
+})
 
 const WIN_REGISTRY_BROWSERS = [
   "chrome.exe",
@@ -102,7 +113,7 @@ function winBrowserPaths(env) {
   ].filter(Boolean)
 }
 
-export function browserCandidates(platformName = process.platform, env = process.env, lookup = registryAppPath) {
+export function browserCandidates(platformName = process.platform, env = process.env) {
   const candidates = []
   const override = String(env.MAGPIE_MUSEWORK_BROWSER || "").trim()
   if (override) candidates.push(override)
@@ -115,10 +126,6 @@ export function browserCandidates(platformName = process.platform, env = process
     )
   } else if (platformName === "win32") {
     candidates.push(...winBrowserPaths(env))
-    for (const exe of WIN_REGISTRY_BROWSERS) {
-      const found = lookup(exe)
-      if (found) candidates.push(found)
-    }
   } else {
     for (const name of ["google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"]) {
       const found = which(name)
@@ -159,11 +166,11 @@ export function parseMusaAuth(raw, uidHint = "") {
   return { ...cred, uid: cred.accountId }
 }
 
-async function waitForFile(file, timeoutMs) {
+async function waitForFile(file, timeoutMs, signal) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (existsSync(file)) return true
-    await sleep(200)
+    await sleep(200, signal)
   }
   return false
 }
@@ -172,14 +179,22 @@ async function waitForFile(file, timeoutMs) {
 function waitChildExit(child, timeoutMs) {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      try { child.kill("SIGKILL") } catch {}
-      resolve()
-    }, timeoutMs)
-    child.once("exit", () => {
+    let forceTimer = null
+    const done = () => {
       clearTimeout(timer)
+      clearTimeout(forceTimer)
       resolve()
-    })
+    }
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL") } catch { done(); return }
+      // 强杀之后也要等 exit，不能让删除 profile 与仍在运行的浏览器竞争。
+      forceTimer = setTimeout(done, 5_000)
+      child.once("exit", () => {
+        clearTimeout(forceTimer)
+        done()
+      })
+    }, timeoutMs)
+    child.once("exit", done)
   })
 }
 
@@ -198,7 +213,7 @@ async function removeProfile(dir) {
   }
 }
 
-function cdpConnect(url) {
+function cdpConnect(url, signal, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
     if (typeof WebSocket !== "function") {
       reject(new Error("当前运行时不支持浏览器自动登录（需要 Node 22+ 的 WebSocket）"))
@@ -209,34 +224,56 @@ function cdpConnect(url) {
     let next = 1
     let opened = false
     let closed = false
-    // 浏览器关掉/调试端口断开时，挂着的命令必须立刻失败，否则登录轮询会永远卡住。
+    const connectTimer = setTimeout(() => {
+      try { socket.close() } catch {}
+      fail(new Error("连接浏览器调试端口超时"))
+    }, timeoutMs)
     const fail = (message) => {
-      const error = new Error(message)
-      for (const waiter of pending.values()) waiter.rej(error)
+      if (closed) return
+      closed = true
+      clearTimeout(connectTimer)
+      signal?.removeEventListener?.("abort", onAbort)
+      const error = message instanceof Error ? message : new Error(message)
+      for (const waiter of pending.values()) {
+        clearTimeout(waiter.timer)
+        waiter.rej(error)
+      }
       pending.clear()
-      if (opened) return
-      opened = true
-      reject(error)
+      if (!opened) {
+        opened = true
+        reject(error)
+      }
     }
+    const onAbort = () => {
+      try { socket.close() } catch {}
+      fail(signal.reason || new Error("浏览器登录已取消"))
+    }
+    if (signal?.aborted) { onAbort(); return }
+    signal?.addEventListener?.("abort", onAbort, { once: true })
     socket.onopen = () => {
       if (closed) return
       opened = true
+      clearTimeout(connectTimer)
       resolve({
         send(method, params) {
           if (closed) return Promise.reject(new Error("浏览器调试连接已关闭"))
           const id = next++
           return new Promise((res, rej) => {
-            pending.set(id, { res, rej })
+            const timer = setTimeout(() => {
+              pending.delete(id)
+              rej(new Error(`浏览器调试命令超时：${method}`))
+            }, timeoutMs)
+            pending.set(id, { res, rej, timer })
             try {
               socket.send(JSON.stringify({ id, method, params: params ?? {} }))
             } catch (error) {
+              clearTimeout(timer)
               pending.delete(id)
               rej(error)
             }
           })
         },
         close() {
-          closed = true
           try { socket.close() } catch {}
           fail("浏览器调试连接已关闭")
         },
@@ -247,38 +284,41 @@ function cdpConnect(url) {
       try { message = JSON.parse(typeof event.data === "string" ? event.data : String(event.data)) } catch { return }
       const waiter = message?.id ? pending.get(message.id) : null
       if (!waiter) return
+      clearTimeout(waiter.timer)
       pending.delete(message.id)
       if (message.error) waiter.rej(new Error(message.error.message || "CDP 错误"))
       else waiter.res(message.result)
     }
-    socket.onerror = () => {
-      if (closed) return
-      closed = true
-      fail("连不上浏览器的调试端口")
-    }
-    socket.onclose = () => {
-      if (closed) return
-      closed = true
-      fail("浏览器调试连接已关闭")
-    }
+    socket.onerror = () => fail("连不上浏览器的调试端口")
+    socket.onclose = () => fail("浏览器调试连接已关闭")
   })
 }
 
-async function browserClient(port) {
-  const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(5000) })
+async function browserClient(port, signal, timeoutMs = 5000, fetchDebug = fetch) {
+  const response = await fetchDebug(`http://127.0.0.1:${port}/json/version`, {
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+  })
   if (!response.ok) return null
   const info = await response.json()
   if (!info?.webSocketDebuggerUrl) return null
-  return cdpConnect(info.webSocketDebuggerUrl)
+  return cdpConnect(info.webSocketDebuggerUrl, signal, timeoutMs)
 }
 
-async function pageClient(port) {
-  const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5000) })
+async function pageClient(port, signal, timeoutMs = 5000, pageUrl = "", fetchDebug = fetch) {
+  const response = await fetchDebug(`http://127.0.0.1:${port}/json/list`, {
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+  })
   if (!response.ok) return null
   const targets = await response.json()
-  const page = Array.isArray(targets) ? targets.find((target) => target.type === "page") : null
-  if (!page?.webSocketDebuggerUrl) return null
-  return cdpConnect(page.webSocketDebuggerUrl)
+  const pages = Array.isArray(targets) ? targets.filter((target) => target.type === "page" && target.webSocketDebuggerUrl) : []
+  const page = pages.find((target) => target.url === pageUrl) || pages.find((target) => {
+    try {
+      const url = new URL(target.url)
+      return url.protocol === "https:" && (url.hostname === "museai.im" || url.hostname.endsWith(".museai.im"))
+    } catch { return false }
+  })
+  if (!page) return null
+  return cdpConnect(page.webSocketDebuggerUrl, signal, timeoutMs)
 }
 
 export function refreshTokenOf(cookies) {
@@ -296,11 +336,11 @@ export function refreshTokenOf(cookies) {
  * 优先 **浏览器级** Storage.getCookies（不 attach 页面、不碰 Runtime 域），
  * 拿不到 refresh_token 再回退到页面里读 localStorage.musa_auth。
  */
-async function readLoginState(port, { fetchImpl = fetch, device, signal } = {}) {
+async function readLoginState(port, { fetchImpl = fetch, device, signal, cdpTimeoutMs, pageUrl, fetchDebug = fetch } = {}) {
   // ① 浏览器级 cookie（最稳，也最不容易被 Turnstile 风控盯上）
   let browser = null
   try {
-    browser = await browserClient(port)
+    browser = await browserClient(port, signal, cdpTimeoutMs, fetchDebug)
     if (browser) {
       const result = await browser.send("Storage.getCookies", {})
       const token = refreshTokenOf(result?.cookies)
@@ -322,7 +362,13 @@ async function readLoginState(port, { fetchImpl = fetch, device, signal } = {}) 
   }
 
   // ② 兜底：页面 localStorage.musa_auth
-  const client = await pageClient(port)
+  let client = null
+  try {
+    client = await pageClient(port, signal, cdpTimeoutMs, pageUrl, fetchDebug)
+  } catch (error) {
+    if (signal?.aborted) throw error
+    return null
+  }
   if (!client) return null
   try {
     const evaluated = await client.send("Runtime.evaluate", {
@@ -351,11 +397,12 @@ async function readLoginState(port, { fetchImpl = fetch, device, signal } = {}) 
 /** 打开临时浏览器登录，返回 {access, refresh, expires, uid}；超时/取消会抛错。 */
 export async function chromiumLogin({
   browser, url, timeoutMs = 5 * 60 * 1000, signal, fetchImpl = fetch, device,
+  spawnImpl = spawn, sleepImpl = sleep, cdpTimeoutMs = 5000, fetchDebug = fetch,
 } = {}) {
   const exe = browser || findBrowser()
   if (!exe) throw new Error("没有找到 Chromium 内核浏览器（Chrome / Edge / 360极速 / QQ 等）")
   const profile = mkdtempSync(join(tmpdir(), "magpie-musework-"))
-  const child = spawn(exe, [
+  const child = spawnImpl(exe, [
     `--user-data-dir=${profile}`,
     "--remote-debugging-port=0",
     "--no-first-run",
@@ -365,26 +412,50 @@ export async function chromiumLogin({
     "--disable-blink-features=AutomationControlled",
     url,
   ], { stdio: "ignore" })
+  let spawnError = null
+  const childController = new AbortController()
+  const failStartup = (error) => {
+    spawnError ||= error instanceof Error ? error : new Error("浏览器未能启动")
+    childController.abort(spawnError)
+  }
+  child.once("error", failStartup)
+  child.once("exit", (code) => {
+    if (code) failStartup(new Error(`浏览器启动失败（退出码 ${code}）`))
+  })
+  const timeout = AbortSignal.timeout(timeoutMs + 20_000)
+  const deadlineSignal = AbortSignal.any([signal, timeout, childController.signal].filter(Boolean))
+  const failIfAborted = () => {
+    if (spawnError) throw spawnError
+    if (timeout.aborted) throw new Error(`等待登录超时（${Math.max(1, Math.round(timeoutMs / 60_000))} 分钟）`)
+    deadlineSignal.throwIfAborted()
+  }
   try {
     const portFile = join(profile, "DevToolsActivePort")
-    if (!(await waitForFile(portFile, 15_000))) throw new Error("浏览器没有打开调试端口")
+    if (!(await waitForFile(portFile, 15_000, deadlineSignal))) {
+      throw spawnError || new Error("浏览器没有打开调试端口")
+    }
     const port = Number(readFileSync(portFile, "utf8").split(/\r?\n/)[0])
     if (!Number.isFinite(port) || port <= 0) throw new Error("浏览器调试端口无效")
 
     // 给页面一点时间加载（Turnstile / 登录页脚本）
-    await sleep(2000)
+    await sleepImpl(2000, deadlineSignal)
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
-      signal?.throwIfAborted()
+      failIfAborted()
       let cred = null
-      try { cred = await readLoginState(port, { fetchImpl, device, signal }) } catch (error) {
-        if (signal?.aborted) throw error
+      try { cred = await readLoginState(port, { fetchImpl, device, signal: deadlineSignal, cdpTimeoutMs, pageUrl: url, fetchDebug }) } catch (error) {
+        if (deadlineSignal.aborted) failIfAborted()
       }
       if (cred) return cred
-      await sleep(2000)
+      await sleepImpl(2000, deadlineSignal)
     }
     throw new Error(`等待登录超时（${Math.max(1, Math.round(timeoutMs / 60_000))} 分钟）`)
   } finally {
+    if (process.platform === "win32" && child.pid && child.exitCode === null && child.signalCode === null) {
+      // Chromium 会派生子进程；只 kill 父进程可能让临时 profile 仍被占用。
+      const taskkill = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe")
+      try { execFileSync(taskkill, ["/pid", String(child.pid), "/t", "/f"], { timeout: 5000, windowsHide: true, stdio: "ignore" }) } catch {}
+    }
     try { child.kill("SIGTERM") } catch {}
     // Windows 上浏览器退出后 profile 还被占用一会儿，先等进程真正退出再删；
     // 删不掉的重试必须真的等，不能 unref（否则插件退出时目录残留）。

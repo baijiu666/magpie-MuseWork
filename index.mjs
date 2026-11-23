@@ -63,17 +63,6 @@ function cacheKeyOf(auth) {
   return String(auth?.uid || auth?.accountId || auth?.access || "").slice(-64)
 }
 
-function loginErrorText(error) {
-  const status = Number(error?.status) || 0
-  const code = String(error?.upstreamCode || "").toUpperCase()
-  if (code === "USER_INVALID_TOKEN" || status === 401) return "access_token 无效或已过期，请重新获取"
-  if (code === "ACCOUNT_BANNED") return "该 MuseWork 账号已被封禁"
-  if (code === "ACCOUNT_DISABLED") return "该 MuseWork 账号已被禁用"
-  if (code === "USER_LOGIN_LOCKED") return "登录尝试过于频繁，账号已临时锁定，请稍后再试"
-  if (code === "TOO_MANY_REQUESTS" || status === 429) return "请求过于频繁，请稍后再试"
-  return String(error?.message || error)
-}
-
 async function readJsonBody(input, init) {
   if (typeof init?.body === "string") return JSON.parse(init.body)
   if (init?.body instanceof Uint8Array) return JSON.parse(new TextDecoder().decode(init.body))
@@ -170,9 +159,11 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
       source: cred?.source || "",
     }
     if (!current.access) throw upstreamError("登录凭据为空", 400, { code: CODES.invalidRequest })
+    let renewed = false
     const renew = async () => {
-      const renewed = await refreshAccess(fetchImpl, current.refresh, device, { signal })
-      return { ...renewed, source: current.source || "refresh" }
+      const next = await refreshAccess(fetchImpl, current.refresh, device, { signal })
+      renewed = true
+      return { ...next, source: current.source || "refresh" }
     }
     if (current.refresh && current.expires > 0 && current.expires <= Date.now()) {
       current = await renew()
@@ -181,10 +172,10 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
       const profile = await fetchSelf(fetchImpl, current.access, device, { signal })
       return successPayload(profile, current)
     } catch (error) {
-      if (!isAuthFailure(error) || !current.refresh || current.source === "refresh") throw error
-      const renewed = await renew()
-      const profile = await fetchSelf(fetchImpl, renewed.access, device, { signal })
-      return successPayload(profile, renewed)
+      if (!isAuthFailure(error) || !current.refresh || renewed) throw error
+      current = await renew()
+      const profile = await fetchSelf(fetchImpl, current.access, device, { signal })
+      return successPayload(profile, current)
     }
   }
 
@@ -367,7 +358,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
                 try {
                   return await completeLogin(cred)
                 } catch (error) {
-                  return { type: "failed", error: loginErrorText(error) }
+                  return { type: "failed", error: String(error?.message ?? error) }
                 }
               },
             }
@@ -439,6 +430,12 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
               body = await readJsonBody(input, init)
             } catch {
               return errorResponse("请求体不是合法的 JSON", 400, CODES.invalidRequest)
+            }
+            if (!body || typeof body !== "object" || Array.isArray(body)) {
+              return errorResponse("请求体必须是 JSON 对象", 400, CODES.invalidRequest)
+            }
+            if (!Array.isArray(body.messages) || body.messages.length === 0) {
+              return errorResponse("messages 必须是非空数组", 400, CODES.invalidRequest)
             }
 
             const signal = init?.signal ?? request?.signal
