@@ -93,6 +93,7 @@ Cookie: refresh_token=<refresh_token>
 - 旧的 access_token 立即失效（**实测**：之后再用旧 token 会 `USER_INVALID_TOKEN`）。
 - refresh_token 不轮转；若响应带了新的 `Set-Cookie: refresh_token` 则采纳。
 - 触发：`expires - now < refreshLead`（token 寿命一半，最少 1 分钟、最多 24 小时）。
+- 多账号：`refreshLead` 按最近 30 分钟活跃账号里**最短**的剩余寿命计算，避免长 token 账号掩盖即将过期的账号。
 - 401 → `throw Object.assign(new Error(...), {signIn:"expired"})`；其它错误保持旧 token。
 
 ## 4. 模型目录链路
@@ -177,6 +178,8 @@ Accept: text/event-stream
   "user_timezone":"Asia/Shanghai"
 }
 ```
+
+图片限制：单张 data URL 解码后 ≤ 8 MiB，单轮图片总量 ≤ 16 MiB，远程图片 URL ≤ 8192 字符。
 
 SSE 事件序列（真机）：
 
@@ -284,6 +287,7 @@ Content-Type: application/json
 |---|---|
 | `CONCURRENT_SESSION_LIMIT_EXCEEDED`（HTTP 200 + SSE error） | **每账号一个**闸门（`src/semaphore.mjs`，按 JWT uid/账号分桶，limit = `max_concurrent_sessions`）；`maxConcurrency` 取各账号容量之和，账号间可并行。还没发正文时 1s/2s 退避重试，最多 3 次 |
 | 流静默 | 120 秒没有上游字节 → 504 `upstream_timeout`，中止上游并删除会话 |
+| 下游慢 | 输出队列满时暂停读取上游，避免整段回答堆在内存；继续读取后自动恢复 |
 | `401` / `USER_INVALID_TOKEN` | 标记 `session_expired`，宿主换号或要求重登 |
 | 5xx / 超时 | 原样透传（502/503/504），宿主换号 |
 | 客户端 abort | 立即 abort 上游 fetch、取消上游流；后台删会话完成后才释放账号闸门；取消后不再重试 |

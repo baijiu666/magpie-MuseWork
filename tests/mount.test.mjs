@@ -297,6 +297,27 @@ test("非法 JSON 形状在上游调用前返回 invalid_request", async () => {
   assert.equal(calls.length, 0)
 })
 
+test("非法图片在上游调用前返回 400，不占并发", async () => {
+  const { impl, calls } = fakeFetch()
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const loader = await plugin.auth.loader(async () => authObject())
+  const response = await loader.fetch("https://museai.im/api/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "deepseek-v4-1-flash",
+      stream: true,
+      messages: [{
+        role: "user",
+        content: [{ type: "image_url", image_url: { url: `https://example.com/${"a".repeat(9000)}` } }],
+      }],
+    }),
+  })
+  assert.equal(response.status, 400)
+  assert.equal((await response.json()).error.code, "invalid_request")
+  assert.equal(calls.length, 0)
+  assert.equal(plugin.auth.maxConcurrency, 1)
+})
+
 test("不支持的端点 → 501 not_implemented", async () => {
   const { impl } = fakeFetch()
   const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
@@ -381,6 +402,26 @@ test("uid 缺失时同一 JWT 账号轮换 token 不会多出并发槽", async (
   await plugin.auth.usage(async () => first)
   await plugin.auth.usage(async () => second)
   assert.equal(plugin.auth.maxConcurrency, 5)
+})
+
+test("refreshLead 按多账号最短 token 剩余寿命计算", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  const now = Date.now()
+  const plugin = await MuseWorkAuthPlugin({}, {})
+  await plugin.auth.loader(async () => ({
+    access: jwt({ user_id: "10000000001", exp: Math.floor(now / 1000) + 86400 }),
+    uid: "10000000001",
+    expires: now + 24 * 3600_000,
+  }))
+  await plugin.auth.loader(async () => ({
+    access: jwt({ user_id: "10000000002", exp: Math.floor(now / 1000) + 7200 }),
+    uid: "10000000002",
+    expires: now + 2 * 3600_000,
+  }))
+  assert.equal(plugin.auth.refreshLead, 3600_000)
+
+  t.mock.timers.tick(31 * 60_000)
+  assert.equal(plugin.auth.refreshLead, 24 * 3600_000)
 })
 
 test("maxConcurrency 剔除 30 分钟没再出现的账号", async (t) => {
@@ -825,6 +866,68 @@ test("上游静默流按空闲超时报错并释放账号", async () => {
   assert.match(text, /"status":504/)
   assert.equal(deletes, 1)
   assert.equal(plugin.auth.maxConcurrency, 1)
+})
+
+test("慢客户端产生背压，未读取时不会把上游流全部拉完", async () => {
+  const { museChat } = await import("../src/chat.mjs")
+  const encoder = new TextEncoder()
+  let upstreamPulls = 0
+  let chunkNo = 0
+  const upstream = new ReadableStream({
+    pull(controller) {
+      upstreamPulls += 1
+      chunkNo += 1
+      if (chunkNo <= 20) {
+        controller.enqueue(encoder.encode(sse("component.content", {
+          component_type: "reply", id: "r1", payload: { content_delta: "x" },
+        }, chunkNo)))
+      } else {
+        controller.enqueue(encoder.encode(sse("session.idle", {}, chunkNo)))
+        controller.close()
+      }
+    },
+  })
+  const impl = async (input, init = {}) => {
+    const url = String(input?.url || input)
+    const method = String(init?.method || "GET").toUpperCase()
+    if (url.endsWith("/api/v1/sessions") && method === "POST") {
+      return jsonResponse({ data: { session_id: "session-backpressure", channel_id: "c", agent_id: "a" } })
+    }
+    if (url.includes("/delete")) return jsonResponse({ data: {} })
+    if (url.endsWith("/api/v1/chat/completions")) {
+      return new Response(upstream, { status: 200, headers: { "Content-Type": "text/event-stream" } })
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const response = await museChat({
+    fetchImpl: impl,
+    token: TOKEN,
+    device: {},
+    agentId: "a",
+    channelId: "c",
+    modelKey: "m",
+    body: { messages: [{ role: "user", content: "hi" }] },
+    stream: true,
+    onDone: () => {},
+  })
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  const first = await reader.read()
+  let text = decoder.decode(first.value, { stream: true })
+  const pullsAfterFirstRead = upstreamPulls
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.ok(
+    upstreamPulls - pullsAfterFirstRead <= 2,
+    `慢客户端期间上游又被读取了 ${upstreamPulls - pullsAfterFirstRead} 次`,
+  )
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    text += decoder.decode(value, { stream: true })
+  }
+  text += decoder.decode()
+  assert.match(text, /"content":"x"/)
+  assert.match(text, /data: \[DONE\]/)
 })
 
 test("断流返回结构化错误，不输出正常 [DONE]", async () => {

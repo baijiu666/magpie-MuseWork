@@ -39,6 +39,36 @@ test("data URL 图片 → image 块（base64 + media_type）", () => {
   assert.equal(content[1].image.source.media_type, "image/png")
 })
 
+test("data URL 图片超过单张字节上限时拒绝", () => {
+  const data = "A".repeat(11 * 1024 * 1024)
+  assert.throws(
+    () => buildContent([{
+      role: "user",
+      content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${data}` } }],
+    }]),
+    /单张图片超过 8 MiB/,
+  )
+})
+
+test("多张图片总计超限时拒绝", () => {
+  const url = `data:image/png;base64,${"A".repeat(9 * 1024 * 1024)}`
+  const image = { type: "image_url", image_url: { url } }
+  assert.throws(
+    () => buildContent([{ role: "user", content: [image, image, image] }]),
+    /图片总计超过 16 MiB/,
+  )
+})
+
+test("过长的 http 图片 URL 被拒绝", () => {
+  assert.throws(
+    () => buildContent([{
+      role: "user",
+      content: [{ type: "image_url", image_url: `https://example.com/${"a".repeat(9000)}` }],
+    }]),
+    /图片 URL 超过/,
+  )
+})
+
 test("http(s) 图片 → image.source.url", () => {
   const content = buildContent([{
     role: "user",

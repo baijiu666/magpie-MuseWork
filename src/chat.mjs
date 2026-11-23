@@ -23,9 +23,18 @@ const LABELS = Object.freeze({
 })
 
 const MAX_CONTENT_CHARS = 1_000_000
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024
+const MAX_TOTAL_IMAGE_BYTES = 16 * 1024 * 1024
+const MAX_IMAGE_URL_CHARS = 8 * 1024
 
 function textOf(value) {
   return typeof value === "string" ? value : ""
+}
+
+function base64Bytes(text) {
+  if (!text) return 0
+  const padding = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0
+  return Math.max(0, Math.floor((text.length * 3) / 4) - padding)
 }
 
 function parseImageUrl(url) {
@@ -33,9 +42,19 @@ function parseImageUrl(url) {
   if (!text) return null
   const match = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/iu.exec(text)
   if (match) {
-    return { source: { data: match[2].replace(/\s+/gu, ""), media_type: match[1].toLowerCase() } }
+    const data = match[2].replace(/\s+/gu, "")
+    const bytes = base64Bytes(data)
+    if (bytes > MAX_IMAGE_BYTES) {
+      throw upstreamError(`单张图片超过 ${MAX_IMAGE_BYTES / 1024 / 1024} MiB 上限`, 400, { code: "invalid_request" })
+    }
+    return { source: { data, media_type: match[1].toLowerCase() }, bytes }
   }
-  if (/^https?:\/\//iu.test(text)) return { source: { url: text } }
+  if (/^https?:\/\//iu.test(text)) {
+    if (text.length > MAX_IMAGE_URL_CHARS) {
+      throw upstreamError(`图片 URL 超过 ${MAX_IMAGE_URL_CHARS} 字符上限`, 400, { code: "invalid_request" })
+    }
+    return { source: { url: text }, bytes: 0 }
+  }
   return null
 }
 
@@ -47,6 +66,7 @@ export function buildContent(messages) {
   const list = Array.isArray(messages) ? messages.filter((item) => item && typeof item === "object") : []
   const blocks = []
   let index = 0
+  let imageBytes = 0
 
   const pushText = (value) => {
     const text = String(value ?? "")
@@ -62,6 +82,12 @@ export function buildContent(messages) {
   const pushImage = (url) => {
     const parsed = parseImageUrl(url)
     if (!parsed) return
+    imageBytes += parsed.bytes
+    if (imageBytes > MAX_TOTAL_IMAGE_BYTES) {
+      throw upstreamError(`对话中的图片总计超过 ${MAX_TOTAL_IMAGE_BYTES / 1024 / 1024} MiB 上限`, 400, {
+        code: "invalid_request",
+      })
+    }
     blocks.push({
       id: `image-${index += 1}`,
       type: "image",
@@ -223,7 +249,7 @@ const ERROR_BODY_MAX_BYTES = 64 * 1024
  * onError 返回 true 表示“可以重试”，pump 会停止；否则异常继续上抛。
  * 上游超过 idleMs 没发任何字节就中止，避免静默流永久占住账号闸门。
  */
-async function pumpStream({ reader, translator, onFrames, onError, idleMs = STREAM_IDLE_MS, onIdle }) {
+async function pumpStream({ reader, translator, onFrames, onError, idleMs = STREAM_IDLE_MS, onIdle, beforeRead }) {
   const decoder = new TextDecoder()
   let idleTimer = null
   let rejectIdle = null
@@ -239,6 +265,8 @@ async function pumpStream({ reader, translator, onFrames, onError, idleMs = STRE
   }
   try {
     while (!translator.done) {
+      await beforeRead?.()
+      if (translator.done) break
       armIdle()
       const { done, value } = idle ? await Promise.race([reader.read(), idle]) : await reader.read()
       if (done) {
@@ -318,12 +346,13 @@ export async function museChat({
   modelKey,
   reasoningEffort,
   body,
+  content: preparedContent,
   stream,
   signal,
   onDone,
   idleMs = STREAM_IDLE_MS,
 }) {
-  const content = buildContent(body?.messages)
+  const content = preparedContent ?? buildContent(body?.messages)
   if (!content.length) throw upstreamError("messages 不能为空", 400, { code: "invalid_request" })
   const userTimezone = timezoneOf()
   const encoder = new TextEncoder()
@@ -433,76 +462,103 @@ export async function museChat({
     release()
   }
 
+  // 下游队列满时不要再从上游读，避免慢客户端把整段回答堆在内存里。
+  let demandResolve = null
+  const releaseDemand = () => {
+    const resolve = demandResolve
+    demandResolve = null
+    resolve?.()
+  }
+
   const streamBody = new ReadableStream({
-    async start(controller) {
+    start(controller) {
       const emit = (frames) => {
         if (cancelled) return
         for (const frame of frames) controller.enqueue(encoder.encode(frame))
       }
-
-      let attempt = 1
-      try {
-        let current = turn
-        while (true) {
-          let retry = false
-          const translator = new MuseTranslator(modelKey)
-          const reader = current.response.body.getReader()
-          activeReader = reader
-          try {
-            await pumpStream({
-              reader,
-              translator,
-              onFrames: emit,
-              idleMs,
-              onIdle: (error) => turnController.abort(error),
-              onError: (error) => {
-                // 还没往外发过任何帧 → 可以安全重试；已经发过正文就如实报错。
-                if (!translator.started && !cancelled && !signal?.aborted
-                    && isConcurrencyLimit(error) && attempt < MAX_ATTEMPTS) {
-                  retry = true
-                  return true
-                }
-                return false
-              },
-            })
-          } finally {
-            activeReader = null
-            try { await reader.cancel() } catch {}
-            await deleteSession(fetchImpl, { token, device, sessionId: current.session.sessionId })
-          }
-
-          if (!retry) break
-          attempt += 1
-          // 重试前后都检查取消，删除会话期间取消也不能再开新会话。
-          if (cancelled) break
-          await sleep(1000 * (attempt - 1), turnSignal())
-          if (cancelled) break
-          current = await openTurnWithRetry(attempt)
+      const waitForDemand = () => {
+        if (cancelled || controller.desiredSize === null || controller.desiredSize > 0) {
+          return Promise.resolve()
         }
-      } catch (error) {
-        if (!signal?.aborted && !cancelled) {
-          try {
-            const status = chatErrorStatus(error)
-            const code = errorCode(error)
-            const payload = {
-              error: {
-                message: error?.message || String(error),
-                type: status >= 500 ? "upstream_error" : "invalid_request_error",
-                code,
-                status,
-              },
-            }
-            emit([`data: ${JSON.stringify(payload)}\n\n`])
-          } catch {}
-        }
-      } finally {
-        try { controller.close() } catch {}
-        close()
+        return new Promise((resolve) => { demandResolve = resolve })
       }
+      const run = async () => {
+        let attempt = 1
+        try {
+          let current = turn
+          while (true) {
+            let retry = false
+            const translator = new MuseTranslator(modelKey)
+            const reader = current.response.body.getReader()
+            activeReader = reader
+            try {
+              await pumpStream({
+                reader,
+                translator,
+                onFrames: emit,
+                idleMs,
+                beforeRead: waitForDemand,
+                onIdle: (error) => turnController.abort(error),
+                onError: (error) => {
+                  // 还没往外发过任何帧 → 可以安全重试；已经发过正文就如实报错。
+                  if (!translator.started && !cancelled && !signal?.aborted
+                      && isConcurrencyLimit(error) && attempt < MAX_ATTEMPTS) {
+                    retry = true
+                    return true
+                  }
+                  return false
+                },
+              })
+            } finally {
+              activeReader = null
+              try { await reader.cancel() } catch {}
+              await deleteSession(fetchImpl, { token, device, sessionId: current.session.sessionId })
+            }
+
+            if (!retry) break
+            attempt += 1
+            // 重试前后都检查取消，删除会话期间取消也不能再开新会话。
+            if (cancelled) break
+            await sleep(1000 * (attempt - 1), turnSignal())
+            if (cancelled) break
+            current = await openTurnWithRetry(attempt)
+          }
+        } catch (error) {
+          if (!signal?.aborted && !cancelled) {
+            try {
+              const status = chatErrorStatus(error)
+              const code = errorCode(error)
+              const payload = {
+                error: {
+                  message: error?.message || String(error),
+                  type: status >= 500 ? "upstream_error" : "invalid_request_error",
+                  code,
+                  status,
+                },
+              }
+              emit([`data: ${JSON.stringify(payload)}\n\n`])
+            } catch {}
+          }
+        } finally {
+          releaseDemand()
+          try { controller.close() } catch {}
+          close()
+        }
+      }
+      // start 必须同步完成，pull 才会在消费者读取时触发。
+      run().catch((error) => {
+        try { controller.error(error) } catch {}
+        releaseDemand()
+        close()
+      })
+    },
+    pull() {
+      releaseDemand()
     },
     cancel() {
       // 取消立即返回；后台删完旧会话后才释放账号槽位，不阻塞客户端退出。
       cancelled = true
+      releaseDemand()
       try { turnController.abort(new Error("客户端已取消")) } catch {}
       try { activeReader?.cancel?.().catch(() => {}) } catch {}
     },

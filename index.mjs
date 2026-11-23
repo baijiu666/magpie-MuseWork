@@ -35,7 +35,7 @@ import {
   resolveAgentChannel,
   staticModels,
 } from "./src/catalog.mjs"
-import { museChat, reasoningEffortOf } from "./src/chat.mjs"
+import { buildContent, museChat, reasoningEffortOf } from "./src/chat.mjs"
 import { loadDevice } from "./src/device.mjs"
 import { createLimiter } from "./src/semaphore.mjs"
 import {
@@ -85,7 +85,8 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
   const device = loadDevice()
 
   let maxConcurrency = DEFAULT_MAX_CONCURRENCY
-  let lastTtlMs = DEFAULT_TTL_MS
+  const authExpiries = new Map()
+  const authSeen = new Map()
   const catalogCache = new Map()
   let catalogGeneration = 0
   // 本机导入游标：账号 → refresh/access 指纹；同一账号换了新登录态可再次导入。
@@ -155,15 +156,31 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
     catalogCache.clear()
     importedLocalAccounts.clear()
     localImportsInFlight.clear()
+    authExpiries.clear()
+    authSeen.clear()
     limiters.clear()
     limiterSeen.clear()
     maxConcurrency = DEFAULT_MAX_CONCURRENCY
   })
 
+  const rememberExpiry = (auth, expires) => {
+    const at = Number(expires) || 0
+    if (at <= Date.now()) return
+    const key = cacheKeyOf(auth) || "default"
+    authExpiries.set(key, at)
+    authSeen.set(key, Date.now())
+    if (authExpiries.size > 64) {
+      for (const oldKey of authExpiries.keys()) {
+        if (oldKey === key) continue
+        authExpiries.delete(oldKey)
+        authSeen.delete(oldKey)
+        break
+      }
+    }
+  }
+
   const syncTtl = (auth) => {
-    const expires = Number(auth?.expires) || 0
-    const remaining = expires - Date.now()
-    if (remaining > 0) lastTtlMs = remaining
+    if (auth?.expires) rememberExpiry(auth, auth.expires)
   }
 
   /** 用 token 换 magpie 登录态；已过期或 401 时用 refresh 续一次。 */
@@ -247,9 +264,21 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
         recomputeMaxConcurrency()
         return maxConcurrency
       },
-      // 续期提前量 = token 寿命的一半，最少 1 分钟、最多 24 小时。
+      // 续期提前量 = 所有活跃账号剩余寿命最小值的一半，最少 1 分钟、最多 24 小时。
+      // 多账号时按最短寿命计算，避免刚同步过长 token 的账号把短 token 账号挤到过期。
       get refreshLead() {
-        return Math.min(Math.max(Math.floor(lastTtlMs / 2), 60_000), 24 * 3600_000)
+        const now = Date.now()
+        let minRemaining = Infinity
+        for (const [key, expires] of authExpiries) {
+          if (now - (authSeen.get(key) || 0) > ACCOUNT_IDLE_TTL) {
+            authExpiries.delete(key)
+            authSeen.delete(key)
+            continue
+          }
+          minRemaining = Math.min(minRemaining, Math.max(0, expires - now))
+        }
+        const remaining = Number.isFinite(minRemaining) ? minRemaining : DEFAULT_TTL_MS
+        return Math.min(Math.max(Math.floor(remaining / 2), 60_000), 24 * 3600_000)
       },
 
       // ═══ ② 登录 ═══════════════════════════════════════════════════
@@ -380,7 +409,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
         if (!refreshToken) return undefined
         try {
           const renewed = await refreshAccess(fetchImpl, refreshToken, device)
-          lastTtlMs = Math.max(60_000, renewed.expires - Date.now())
+          rememberExpiry(auth, renewed.expires)
           return {
             access: renewed.access,
             refresh: renewed.refresh || refreshToken,
@@ -462,6 +491,8 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
 
             let release = null
             try {
+              // 先做内容/图片校验，非法请求不占用账号并发、也不访问 /agents。
+              const content = buildContent(body.messages)
               const agent = await resolveAgentChannel(fetchImpl, {
                 token: fresh.access,
                 device,
@@ -481,6 +512,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
                 modelKey,
                 reasoningEffort,
                 body,
+                content,
                 stream,
                 signal,
                 onDone: release,
