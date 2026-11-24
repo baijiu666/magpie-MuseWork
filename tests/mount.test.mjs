@@ -221,6 +221,18 @@ test("loader GET /models 返回 OpenAI 列表", async () => {
   assert.equal(json.data[0].id, "deepseek-v4-1-flash")
 })
 
+test("loader GET /models/{id} 返回单个模型，未知模型 404", async () => {
+  const { impl } = fakeFetch()
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const loader = await plugin.auth.loader(async () => authObject())
+  const found = await loader.fetch("https://museai.im/api/v1/models/deepseek-v4-1-flash", { method: "GET" })
+  assert.equal(found.status, 200)
+  assert.equal((await found.json()).id, "deepseek-v4-1-flash")
+  const missing = await loader.fetch("https://museai.im/api/v1/models/nope", { method: "GET" })
+  assert.equal(missing.status, 404)
+  assert.equal((await missing.json()).error.code, "model_not_found")
+})
+
 test("loader POST /chat/completions 流式翻译成 OpenAI chunk", async () => {
   clearAgentCache()
   const { impl, calls } = fakeFetch()
@@ -270,6 +282,58 @@ test("loader 非流式折叠成 chat.completion", async () => {
   assert.equal(json.choices[0].message.content, "Hi")
 })
 
+test("省略 stream 时按 OpenAI 默认返回非流式 JSON", async () => {
+  clearAgentCache()
+  const { impl } = fakeFetch()
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const loader = await plugin.auth.loader(async () => authObject())
+  const response = await loader.fetch("https://museai.im/api/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "deepseek-v4-1-flash", messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.match(response.headers.get("content-type"), /application\/json/)
+  const json = await response.json()
+  assert.equal(json.object, "chat.completion")
+})
+
+test("非流式并发错误也会重试并返回 chat.completion", async () => {
+  clearAgentCache()
+  let chatCalls = 0
+  const impl = async (input, init = {}) => {
+    const url = String(input?.url || input)
+    const method = String(init?.method || "GET").toUpperCase()
+    if (url.includes("/api/v1/sessions/models")) {
+      return jsonResponse({ data: { models: [{ key: "deepseek-v4-1-flash", name: "D" }] } })
+    }
+    if (url.includes("/api/v1/agents")) {
+      return jsonResponse({ data: { agents: [{
+        agent_id: "a", agent_status: "active", channels: [{ channel_id: "c", channel_type: "web" }],
+      }] } })
+    }
+    if (url.endsWith("/api/v1/sessions") && method === "POST") {
+      return jsonResponse({ data: { session_id: `s-${chatCalls}`, channel_id: "c", agent_id: "a" } })
+    }
+    if (url.includes("/delete")) return jsonResponse({ data: {} })
+    if (url.endsWith("/api/v1/chat/completions")) {
+      chatCalls += 1
+      if (chatCalls === 1) {
+        return sseResponse([sse("error", { code: "CONCURRENT_SESSION_LIMIT_EXCEEDED", message: "busy" })])
+      }
+      return sseResponse(CHAT_FRAMES)
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const loader = await plugin.auth.loader(async () => authObject())
+  const response = await loader.fetch("https://museai.im/api/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "deepseek-v4-1-flash", stream: false, messages: [{ role: "user", content: "hi" }] }),
+  })
+  const json = await response.json()
+  assert.equal(chatCalls, 2)
+  assert.equal(json.choices[0].message.content, "Hi")
+})
+
 test("上游 HTTP 400 → 插件返回 400 + invalid_request", async () => {
   clearAgentCache()
   const { impl } = fakeFetch({ chatStatus: 400 })
@@ -289,7 +353,7 @@ test("非法 JSON 形状在上游调用前返回 invalid_request", async () => {
   const { impl, calls } = fakeFetch()
   const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
   const loader = await plugin.auth.loader(async () => authObject())
-  for (const body of ["null", "[]", '"text"', JSON.stringify({ model: "m", messages: {} })]) {
+  for (const body of ["{", "null", "[]", '"text"', JSON.stringify({ model: "m", messages: {} })]) {
     const response = await loader.fetch("https://museai.im/api/v1/chat/completions", { method: "POST", body })
     assert.equal(response.status, 400)
     assert.equal((await response.json()).error.code, "invalid_request")
@@ -316,6 +380,32 @@ test("非法图片在上游调用前返回 400，不占并发", async () => {
   assert.equal((await response.json()).error.code, "invalid_request")
   assert.equal(calls.length, 0)
   assert.equal(plugin.auth.maxConcurrency, 1)
+})
+
+test("Uint8Array / ReadableStream / Request 的非法 JSON 都返回 400", async () => {
+  const { impl, calls } = fakeFetch()
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const loader = await plugin.auth.loader(async () => authObject())
+  const url = "https://museai.im/api/v1/chat/completions"
+  const encoder = new TextEncoder()
+  const bodies = [
+    encoder.encode("{"),
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode("{"))
+        controller.close()
+      },
+    }),
+    new Request(url, { method: "POST", body: "{" }),
+  ]
+  for (const body of bodies) {
+    const response = await loader.fetch(body instanceof Request ? body : url, {
+      method: "POST",
+      ...(body instanceof Request ? {} : { body }),
+    })
+    assert.equal(response.status, 400)
+  }
+  assert.equal(calls.length, 0)
 })
 
 test("不支持的端点 → 501 not_implemented", async () => {
@@ -351,6 +441,228 @@ test("usage 给出积分窗口", async () => {
   assert.match(window.display, /291 \/ 300 积分/)
 })
 
+test("两个账号未拉额度时 maxAccounts=2，maxConcurrency 仍是每账号 1", async () => {
+  const plugin = await MuseWorkAuthPlugin({}, {})
+  const expires = Date.now() + 3600_000
+  const first = { access: TOKEN, uid: "10000000001", expires }
+  const second = {
+    access: jwt({ user_id: "10000000002", exp: Math.floor(expires / 1000) + 1 }),
+    uid: "10000000002",
+    expires,
+  }
+  await plugin.auth.loader(async () => first)
+  await plugin.auth.loader(async () => second)
+  assert.equal(plugin.auth.maxConcurrency, 1)
+  assert.equal(plugin.auth.maxAccounts, 2)
+})
+
+test("并发 refresh 同一 refresh_token 只发一次上游请求", async () => {
+  let refreshCalls = 0
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const impl = async (input) => {
+    const url = String(input?.url || input)
+    if (url.endsWith("/api/v1/auth/tokens/refresh")) {
+      refreshCalls += 1
+      await gate
+      return jsonResponse({ data: { access_token: TOKEN, expires_in: 3600 } })
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const auth = authObject()
+  const first = plugin.auth.refresh(auth)
+  const second = plugin.auth.refresh(auth)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(refreshCalls, 1)
+  release()
+  const results = await Promise.all([first, second])
+  assert.equal(results[0].access, results[1].access)
+})
+
+test("loader /models 鉴权失败返回结构化 401，而不是抛异常", async () => {
+  const impl = async (input) => {
+    const url = String(input?.url || input)
+    if (url.includes("/api/v1/sessions/models")) {
+      return jsonResponse({ code: "USER_INVALID_TOKEN", message: "expired" }, 401)
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const loader = await plugin.auth.loader(async () => authObject())
+  const response = await loader.fetch("https://museai.im/api/v1/models", { method: "GET" })
+  assert.equal(response.status, 401)
+  const json = await response.json()
+  assert.equal(json.error.code, "session_expired")
+})
+
+test("目录中不存在的模型请求直接 404，不建会话", async () => {
+  const { impl, calls } = fakeFetch()
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const loader = await plugin.auth.loader(async () => authObject())
+  const response = await loader.fetch("https://museai.im/api/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-6-astra", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(response.status, 404)
+  assert.equal((await response.json()).error.code, "model_not_found")
+  assert.ok(!calls.some((call) => call.url.includes("/api/v1/agents")))
+  assert.ok(!calls.some((call) => call.url.endsWith("/api/v1/chat/completions")))
+})
+
+test("原型链属性不能冒充模型", async () => {
+  const { impl, calls } = fakeFetch()
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const loader = await plugin.auth.loader(async () => authObject())
+  const single = await loader.fetch("https://museai.im/api/v1/models/constructor", { method: "GET" })
+  assert.equal(single.status, 404)
+  const response = await loader.fetch("https://museai.im/api/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "constructor", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(response.status, 404)
+  assert.equal((await response.json()).error.code, "model_not_found")
+  assert.ok(!calls.some((call) => call.url.includes("/api/v1/agents")))
+})
+
+test("实时目录完全没有可用模型时返回 plan_required", async () => {
+  let agentCalls = 0
+  const impl = async (input) => {
+    const url = String(input?.url || input)
+    if (url.includes("/api/v1/sessions/models")) {
+      return jsonResponse({ data: { models: [{ key: "only-model", name: "Only", available: false }] } })
+    }
+    if (url.includes("/api/v1/agents")) agentCalls += 1
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const loader = await plugin.auth.loader(async () => authObject())
+  const response = await loader.fetch("https://museai.im/api/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "only-model", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(response.status, 403)
+  assert.equal((await response.json()).error.code, "plan_required")
+  assert.equal(agentCalls, 0)
+})
+
+test("模型目录连续失败也不会把静态兜底误标为 live", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  clearAgentCache()
+  let sessions = 0
+  const impl = async (input, init = {}) => {
+    const url = String(input?.url || input)
+    const method = String(init?.method || "GET").toUpperCase()
+    if (url.includes("/api/v1/sessions/models")) {
+      return jsonResponse({ code: "INTERNAL_ERROR", message: "down" }, 500)
+    }
+    if (url.includes("/api/v1/agents")) {
+      return jsonResponse({ data: { agents: [{
+        agent_id: "a", agent_status: "active", channels: [{ channel_id: "c", channel_type: "web" }],
+      }] } })
+    }
+    if (url.endsWith("/api/v1/sessions") && method === "POST") {
+      sessions += 1
+      return jsonResponse({ data: { session_id: `s-${sessions}`, channel_id: "c", agent_id: "a" } })
+    }
+    if (url.includes("/delete")) return jsonResponse({ data: {} })
+    if (url.endsWith("/api/v1/chat/completions")) return sseResponse(CHAT_FRAMES)
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const loader = await plugin.auth.loader(async () => authObject())
+  const request = () => loader.fetch("https://museai.im/api/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "vendor-new-model", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  })
+  const first = await request()
+  await first.text()
+  assert.equal(first.status, 200)
+  t.mock.timers.tick(61_000)
+  const second = await request()
+  await second.text()
+  assert.equal(second.status, 200)
+  assert.equal(sessions, 2)
+})
+
+test("模型目录故障使用 60 秒负缓存，超过后重新请求", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  let modelCalls = 0
+  const impl = async (input) => {
+    const url = String(input?.url || input)
+    if (url.includes("/api/v1/sessions/models")) {
+      modelCalls += 1
+      return jsonResponse({ code: "INTERNAL_ERROR", message: "down" }, 500)
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const first = await plugin.provider.models({}, { auth: authObject() })
+  const second = await plugin.provider.models({}, { auth: authObject() })
+  assert.equal(modelCalls, 1)
+  assert.deepEqual(first, second)
+  t.mock.timers.tick(60_001)
+  await plugin.provider.models({}, { auth: authObject() })
+  assert.equal(modelCalls, 2)
+})
+
+test("65 个账号时仍保留当前账号且 maxAccounts 有上限", async () => {
+  const plugin = await MuseWorkAuthPlugin({}, {})
+  const expires = Date.now() + 3600_000
+  for (let i = 1; i <= 65; i += 1) {
+    const uid = `1000000${String(i).padStart(4, "0")}`
+    await plugin.auth.loader(async () => ({
+      access: jwt({ user_id: uid, exp: Math.floor(expires / 1000) + 1 }),
+      uid,
+      expires,
+    }))
+  }
+  assert.equal(plugin.auth.maxAccounts, 64)
+  assert.equal(plugin.auth.maxConcurrency, 1)
+})
+
+test("清理緩存时在飞的目录请求不会让新请求加入旧任务", async () => {
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  let modelCalls = 0
+  const impl = async (input) => {
+    const url = String(input?.url || input)
+    if (url.includes("/api/v1/sessions/models")) {
+      modelCalls += 1
+      if (modelCalls === 1) await gate
+      return jsonResponse({ data: { models: [{ key: "deepseek-v4-1-flash", name: "D" }] } })
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const first = plugin.provider.models({}, { auth: authObject() })
+  await new Promise((resolve) => setImmediate(resolve))
+  _internal.clearCaches()
+  const second = plugin.provider.models({}, { auth: authObject() })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(modelCalls, 2)
+  release()
+  await Promise.all([first, second])
+})
+
+test("_internal.clearCaches 会清空活跃实例的目录缓存", async () => {
+  let modelCalls = 0
+  const impl = async (input) => {
+    const url = String(input?.url || input)
+    if (url.includes("/api/v1/sessions/models")) {
+      modelCalls += 1
+      return jsonResponse({ data: { models: [{ key: "deepseek-v4-1-flash", name: "D" }] } })
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  await plugin.provider.models({}, { auth: authObject() })
+  assert.equal(modelCalls, 1)
+  _internal.clearCaches()
+  await plugin.provider.models({}, { auth: authObject() })
+  assert.equal(modelCalls, 2)
+})
+
 test("maxConcurrency 随单账号套餐升降", async () => {
   const quota = { maxConcurrentSessions: 5, maxConcurrentTasks: 5 }
   const { impl } = fakeFetch({ subscription: quota })
@@ -369,8 +681,8 @@ test("maxConcurrency 随单账号套餐升降", async () => {
   assert.equal(plugin.auth.maxConcurrency, 1)
 })
 
-test("maxConcurrency 是各账号容量之和，多账号可并行", async () => {
-  const quota = { maxConcurrentSessions: 1, maxConcurrentTasks: 1 }
+test("maxConcurrency 取每账号最大值，maxAccounts 表示活跃账号数", async () => {
+  const quota = { maxConcurrentSessions: 3, maxConcurrentTasks: 3 }
   const { impl } = fakeFetch({ subscription: quota })
   const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
   const first = authObject()
@@ -384,8 +696,15 @@ test("maxConcurrency 是各账号容量之和，多账号可并行", async () =>
   clearUsageCache(first.uid)
   clearUsageCache(second.uid)
   await plugin.auth.usage(async () => first)
+  assert.equal(plugin.auth.maxConcurrency, 3)
+  assert.equal(plugin.auth.maxAccounts, 1)
+
+  quota.maxConcurrentSessions = 5
+  quota.maxConcurrentTasks = 5
+  clearUsageCache(second.uid)
   await plugin.auth.usage(async () => second)
-  assert.equal(plugin.auth.maxConcurrency, 2)
+  assert.equal(plugin.auth.maxConcurrency, 5)
+  assert.equal(plugin.auth.maxAccounts, 2)
 })
 
 test("uid 缺失时同一 JWT 账号轮换 token 不会多出并发槽", async () => {
@@ -438,6 +757,12 @@ test("maxConcurrency 剔除 30 分钟没再出现的账号", async (t) => {
   // 账号登出没有回调：超过空闲窗口后，全局并发数应回落到默认值。
   t.mock.timers.tick(31 * 60_000)
   assert.equal(plugin.auth.maxConcurrency, 1)
+  assert.equal(plugin.auth.maxAccounts, 1)
+
+  // 账号再次活跃时，重建闸门必须沿用已知的付费限额而不是退回 1。
+  await plugin.auth.loader(async () => auth)
+  assert.equal(plugin.auth.maxConcurrency, 5)
+  assert.equal(plugin.auth.maxAccounts, 1)
 })
 
 test("账号刷新 401 时立刻移除并发闸门", async () => {
@@ -451,6 +776,49 @@ test("账号刷新 401 时立刻移除并发闸门", async () => {
   assert.equal(plugin.auth.maxConcurrency, 5)
 
   await assert.rejects(plugin.auth.refresh(auth), /登录已失效/)
+  assert.equal(plugin.auth.maxConcurrency, 1)
+})
+
+test("流式 SSE 鉴权错误会释放账号闸门", async () => {
+  const quota = { maxConcurrentSessions: 5, maxConcurrentTasks: 5 }
+  const impl = async (input, init = {}) => {
+    const url = String(input?.url || input)
+    const method = String(init?.method || "GET").toUpperCase()
+    if (url.endsWith("/api/v1/credits/balance")) {
+      return jsonResponse({ data: [{ credit_type: "bonus", total_credits: 100, remaining_credits: 100 }] })
+    }
+    if (url.endsWith("/api/v1/subscription")) {
+      return jsonResponse({ data: { tier_label: "Pro", quota: { max_concurrent_sessions: quota.maxConcurrentSessions } } })
+    }
+    if (url.includes("/api/v1/sessions/models")) {
+      return jsonResponse({ data: { models: [{ key: "deepseek-v4-1-flash", name: "D" }] } })
+    }
+    if (url.includes("/api/v1/agents")) {
+      return jsonResponse({ data: { agents: [{
+        agent_id: "a", agent_status: "active", channels: [{ channel_id: "c", channel_type: "web" }],
+      }] } })
+    }
+    if (url.endsWith("/api/v1/sessions") && method === "POST") {
+      return jsonResponse({ data: { session_id: "s-auth", channel_id: "c", agent_id: "a" } })
+    }
+    if (url.includes("/delete")) return jsonResponse({ data: {} })
+    if (url.endsWith("/api/v1/chat/completions")) {
+      return sseResponse([sse("error", { code: "USER_INVALID_TOKEN", message: "expired" })])
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const auth = authObject()
+  clearUsageCache(auth.uid)
+  await plugin.auth.usage(async () => auth)
+  assert.equal(plugin.auth.maxConcurrency, 5)
+  const loader = await plugin.auth.loader(async () => auth)
+  const response = await loader.fetch("https://museai.im/api/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "deepseek-v4-1-flash", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  })
+  const text = await response.text()
+  assert.match(text, /USER_INVALID_TOKEN/)
   assert.equal(plugin.auth.maxConcurrency, 1)
 })
 
@@ -571,6 +939,27 @@ test("新 token 资料请求 401 时也不再次续期", async (t) => {
   assert.equal(profileCalls, 2)
 })
 
+test("登录成功后 refreshLead 立即采用新 token 寿命", async (t) => {
+  const expires = Date.now() + 2 * 3600_000
+  // 只给 JWT exp，不给 expires_at；登录后也必须立即记住有效期。
+  localHome(t, [{
+    uid: "10000000001",
+    access: jwt({ user_id: "10000000001", exp: Math.floor(expires / 1000) }),
+    refresh: "refresh-1",
+  }])
+  const impl = async (input) => {
+    const url = String(input?.url || input)
+    if (url.endsWith("/api/v1/users/self")) {
+      return jsonResponse({ data: { id: "10000000001", email: "user@example.com" } })
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const result = await (await localLoginMethod(plugin).authorize()).callback()
+  assert.equal(result.type, "success")
+  assert.ok(plugin.auth.refreshLead <= 3600_000 && plugin.auth.refreshLead > 3500_000)
+})
+
 test("登录前秒级 expires_at 先续期，不先打一次必失败的资料请求", async (t) => {
   let refreshCalls = 0
   let profileCalls = 0
@@ -685,6 +1074,7 @@ test("并发双击从本机导入只处理同一个账号一次", async (t) => {
   const second = await method.authorize()
   const [a, b] = await Promise.all([first.callback(), second.callback()])
   assert.deepEqual([a.type, b.type].sort(), ["failed", "success"])
+  assert.match([a, b].find((result) => result.type === "failed").error, /正在导入/)
   assert.equal(profileCalls, 1)
 })
 
@@ -713,6 +1103,45 @@ test("取消本机导入不会读取或续期账号", async (t) => {
   assert.equal(result.type, "failed")
   assert.equal(refreshCalls, 0)
   assert.equal(profileCalls, 0)
+})
+
+test("账号 B 刷新失败不会清掉账号 A 的本机导入游标", async (t) => {
+  localHome(t, [
+    {
+      uid: "10000000001",
+      access: jwt({ user_id: "10000000001", exp: Math.floor(Date.now() / 1000) + 86400 }),
+      refresh: "refresh-1",
+      expires: Date.now() + 86400_000,
+    },
+    {
+      uid: "10000000002",
+      access: jwt({ user_id: "10000000002", exp: Math.floor(Date.now() / 1000) + 86400 }),
+      refresh: "refresh-2",
+      expires: Date.now() + 86400_000,
+    },
+  ])
+  const impl = async (input, init = {}) => {
+    const url = String(input?.url || input)
+    if (url.endsWith("/api/v1/auth/tokens/refresh")) {
+      return jsonResponse({ code: "USER_INVALID_TOKEN", message: "expired" }, 401)
+    }
+    if (url.endsWith("/api/v1/users/self")) {
+      const token = new Headers(init.headers || {}).get("authorization")?.replace(/^Bearer\s+/iu, "") || ""
+      const uid = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8")).user_id
+      return jsonResponse({ data: { id: uid, email: `${uid}@example.com` } })
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const method = localLoginMethod(plugin)
+  const first = await (await method.authorize()).callback()
+  const second = await (await method.authorize()).callback()
+  assert.equal(first.type, "success")
+  assert.equal(second.type, "success")
+  await assert.rejects(plugin.auth.refresh(second), /登录已失效/)
+  const again = await (await method.authorize()).callback()
+  assert.equal(again.uid, second.uid)
+  assert.notEqual(again.uid, first.uid)
 })
 
 test("客户端重新登录后同一账号可以再次从本机导入", async (t) => {
@@ -830,6 +1259,77 @@ test("已经输出内容后遇到并发错误不重试，避免重复正文", as
   assert.doesNotMatch(text, /"content":"Hi"/)
 })
 
+test("并发重试最多创建 3 个 turn，不会嵌套成第 4 个", async () => {
+  const { museChat } = await import("../src/chat.mjs")
+  let sessions = 0
+  const impl = async (input, init = {}) => {
+    const url = String(input?.url || input)
+    const method = String(init?.method || "GET").toUpperCase()
+    if (url.endsWith("/api/v1/sessions") && method === "POST") {
+      sessions += 1
+      return jsonResponse({ data: { session_id: `s-${sessions}`, channel_id: "c", agent_id: "a" } })
+    }
+    if (url.includes("/delete")) return jsonResponse({ data: {} })
+    if (url.endsWith("/api/v1/chat/completions")) {
+      return sseResponse([sse("error", { code: "CONCURRENT_SESSION_LIMIT_EXCEEDED", message: "busy" })])
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const response = await museChat({
+    fetchImpl: impl,
+    token: TOKEN,
+    device: {},
+    agentId: "a",
+    channelId: "c",
+    modelKey: "m",
+    body: { messages: [{ role: "user", content: "hi" }] },
+    stream: true,
+    retryBaseMs: 1,
+    onDone: () => {},
+  })
+  const text = await response.text()
+  assert.equal(sessions, 3)
+  assert.match(text, /CONCURRENT_SESSION_LIMIT_EXCEEDED/)
+  assert.doesNotMatch(text, /data: \[DONE\]/)
+})
+
+test("非流式空闲超时会 abort 上游 signal", async () => {
+  const { museChat } = await import("../src/chat.mjs")
+  let aborted = false
+  const impl = async (input, init = {}) => {
+    const url = String(input?.url || input)
+    const method = String(init?.method || "GET").toUpperCase()
+    if (url.endsWith("/api/v1/sessions") && method === "POST") {
+      return jsonResponse({ data: { session_id: "s-idle", channel_id: "c", agent_id: "a" } })
+    }
+    if (url.includes("/delete")) return jsonResponse({ data: {} })
+    if (url.endsWith("/api/v1/chat/completions")) {
+      return new Response(new ReadableStream({
+        start(controller) {
+          init.signal?.addEventListener("abort", () => {
+            aborted = true
+            controller.error(new Error("aborted"))
+          }, { once: true })
+        },
+      }), { status: 200, headers: { "Content-Type": "text/event-stream" } })
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  await assert.rejects(museChat({
+    fetchImpl: impl,
+    token: TOKEN,
+    device: {},
+    agentId: "a",
+    channelId: "c",
+    modelKey: "m",
+    body: { messages: [{ role: "user", content: "hi" }] },
+    stream: false,
+    idleMs: 20,
+    onDone: () => {},
+  }), /没有返回数据/)
+  assert.equal(aborted, true)
+})
+
 test("上游静默流按空闲超时报错并释放账号", async () => {
   clearAgentCache()
   let deletes = 0
@@ -928,6 +1428,122 @@ test("慢客户端产生背压，未读取时不会把上游流全部拉完", as
   text += decoder.decode()
   assert.match(text, /"content":"x"/)
   assert.match(text, /data: \[DONE\]/)
+})
+
+test("慢客户端不触发上游 idle 超时", async () => {
+  const { museChat } = await import("../src/chat.mjs")
+  const encoder = new TextEncoder()
+  let chunkNo = 0
+  const upstream = new ReadableStream({
+    pull(controller) {
+      chunkNo += 1
+      if (chunkNo <= 5) {
+        controller.enqueue(encoder.encode(sse("component.content", {
+          component_type: "reply", id: "r1", payload: { content_delta: "x" },
+        }, chunkNo)))
+      } else {
+        controller.enqueue(encoder.encode(sse("session.idle", {}, chunkNo)))
+        controller.close()
+      }
+    },
+  })
+  const impl = async (input, init = {}) => {
+    const url = String(input?.url || input)
+    const method = String(init?.method || "GET").toUpperCase()
+    if (url.endsWith("/api/v1/sessions") && method === "POST") {
+      return jsonResponse({ data: { session_id: "session-slow", channel_id: "c", agent_id: "a" } })
+    }
+    if (url.includes("/delete")) return jsonResponse({ data: {} })
+    if (url.endsWith("/api/v1/chat/completions")) {
+      return new Response(upstream, { status: 200, headers: { "Content-Type": "text/event-stream" } })
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const response = await museChat({
+    fetchImpl: impl,
+    token: TOKEN,
+    device: {},
+    agentId: "a",
+    channelId: "c",
+    modelKey: "m",
+    body: { messages: [{ role: "user", content: "hi" }] },
+    stream: true,
+    idleMs: 40,
+    onDone: () => {},
+  })
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  const first = await reader.read()
+  let text = decoder.decode(first.value, { stream: true })
+  await new Promise((resolve) => setTimeout(resolve, 120))
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    text += decoder.decode(value, { stream: true })
+  }
+  text += decoder.decode()
+  assert.doesNotMatch(text, /upstream_timeout|没有返回数据/)
+  assert.match(text, /data: \[DONE\]/)
+})
+
+test("客户端长时间不读会中止本轮并释放账号槽", async () => {
+  const { museChat } = await import("../src/chat.mjs")
+  const encoder = new TextEncoder()
+  let sessions = 0
+  let deletes = 0
+  let chunkNo = 0
+  const upstream = new ReadableStream({
+    pull(controller) {
+      chunkNo += 1
+      if (chunkNo <= 10) {
+        controller.enqueue(encoder.encode(sse("component.content", {
+          component_type: "reply", id: "r1", payload: { content_delta: "x" },
+        }, chunkNo)))
+      } else {
+        controller.enqueue(encoder.encode(sse("session.idle", {}, chunkNo)))
+        controller.close()
+      }
+    },
+  })
+  const impl = async (input, init = {}) => {
+    const url = String(input?.url || input)
+    const method = String(init?.method || "GET").toUpperCase()
+    if (url.endsWith("/api/v1/sessions") && method === "POST") {
+      sessions += 1
+      return jsonResponse({ data: { session_id: "s-stall", channel_id: "c", agent_id: "a" } })
+    }
+    if (url.includes("/delete")) { deletes += 1; return jsonResponse({ data: {} }) }
+    if (url.endsWith("/api/v1/chat/completions")) {
+      return new Response(upstream, { status: 200, headers: { "Content-Type": "text/event-stream" } })
+    }
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const response = await museChat({
+    fetchImpl: impl,
+    token: TOKEN,
+    device: {},
+    agentId: "a",
+    channelId: "c",
+    modelKey: "m",
+    body: { messages: [{ role: "user", content: "hi" }] },
+    stream: true,
+    clientStallMs: 30,
+    onDone: () => {},
+  })
+  const reader = response.body.getReader()
+  await reader.read()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  const decoder = new TextDecoder()
+  let text = ""
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    text += decoder.decode(value, { stream: true })
+  }
+  text += decoder.decode()
+  assert.match(text, /客户端长时间未读取/)
+  assert.equal(sessions, 1)
+  assert.equal(deletes, 1)
 })
 
 test("断流返回结构化错误，不输出正常 [DONE]", async () => {

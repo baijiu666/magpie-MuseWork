@@ -45,6 +45,7 @@ test("collect 模式直接累积工具调用，已执行工具不伪装成待客
   assert.equal(calls[0].function.name, "web_search")
   assert.equal(calls[0].function.arguments, '{"type":"info","time":"day"}')
   assert.equal(folded.choices[0].finish_reason, "stop")
+  assert.equal(folded.choices[0].message.content, null)
 })
 
 test("同一 group 的多个工具调用使用不同 id，并各自保留参数", () => {
@@ -67,6 +68,38 @@ test("同一 group 的多个工具调用使用不同 id，并各自保留参数"
   assert.equal(calls.length, 2)
   assert.deepEqual(calls.map((call) => call.id), ["call-1", "call-1#1"])
   assert.deepEqual(calls.map((call) => call.function.arguments), ['{"query":"x"}', '{"path":"a.txt"}'])
+})
+
+test("同一 group 结束后再复用也不会产生重复 tool id", () => {
+  const translator = new MuseTranslator("m", { collect: true })
+  for (const [id, index] of [["tc1", 1], ["tc2", 4]]) {
+    translator.push(sse("component.start", {
+      component_type: "tool_call", id, payload: { tool_name: "web_search", tool_call_group_id: "g1" },
+    }, index))
+    translator.push(sse("component.content", {
+      component_type: "tool_call", id, payload: { content: "{}" },
+    }, index + 1))
+    translator.push(sse("component.end", {
+      component_type: "tool_call", id, payload: { tool_call_group_id: "g1" },
+    }, index + 2))
+  }
+  translator.push(sse("session.idle", {}, 9))
+  assert.deepEqual(
+    translator.toCompletion().choices[0].message.tool_calls.map((call) => call.id),
+    ["g1", "g1#1"],
+  )
+})
+
+test("新 reply 的 component.end 不会因上一条 reply 已有增量而被丢弃", () => {
+  const translator = new MuseTranslator("m", { collect: true })
+  translator.push(sse("component.content", {
+    component_type: "reply", id: "r1", payload: { content_delta: "第一" },
+  }, 1))
+  translator.push(sse("component.end", {
+    component_type: "reply", id: "r2", payload: { content: "第二" },
+  }, 2))
+  translator.push(sse("session.idle", {}, 3))
+  assert.equal(translator.toCompletion().choices[0].message.content, "第一第二")
 })
 
 test("对象形式的工具参数序列化后透传，不丢内容", () => {

@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import test from "node:test"
 
-import { browserCandidates, chromiumLogin, findBrowser, parseMusaAuth, refreshTokenOf } from "../src/browser.mjs"
+import { browserCandidates, chromiumLogin, findBrowser, mergePageRefresh, parseMusaAuth, refreshTokenOf } from "../src/browser.mjs"
 
 const ACCESS = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoiOTI3OTQ3Mjk0ODMifQ.sig"
 
@@ -89,6 +89,68 @@ test("findBrowser 在 Linux 使用注入的 PATH 查找浏览器", {
 test("findBrowser 返回字符串（找不到也不能抛）", () => {
   const found = findBrowser("linux", process.env, () => "", () => false)
   assert.equal(found, "")
+})
+
+test("浏览器发现结果缓存，第二次不再查文件或注册表", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "musework-browser-cache-"))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, "chrome.exe")
+  fs.writeFileSync(file, "")
+  const env = { MAGPIE_MUSEWORK_BROWSER: file }
+  assert.equal(findBrowser("win32", env), file)
+  fs.rmSync(file)
+  // 已删除的路径不能继续从缓存里返回真实浏览器路径。
+  assert.notEqual(findBrowser("win32", env), file)
+})
+
+test("浏览器未找到的负结果不永久缓存", {
+  skip: process.platform === "win32" ? "Windows 盘符冒号无法模拟 POSIX PATH，且注册表会找到真实浏览器" : false,
+}, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "musework-browser-negative-"))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, "google-chrome")
+  const env = { PATH: dir }
+  assert.equal(findBrowser("linux", env), "")
+  fs.writeFileSync(file, "")
+  assert.equal(findBrowser("linux", env), file)
+})
+
+test("关闭临时浏览器窗口立即结束登录，不等 5 分钟", async () => {
+  const child = new EventEmitter()
+  Object.assign(child, { pid: null, exitCode: null, signalCode: null })
+  child.kill = () => { child.exitCode = 0; child.emit("exit", 0); return true }
+  let profile = ""
+  const spawnImpl = (_exe, args) => {
+    profile = args[0].slice("--user-data-dir=".length)
+    fs.writeFileSync(path.join(profile, "DevToolsActivePort"), "9222\n")
+    return child
+  }
+  let fetches = 0
+  await assert.rejects(
+    chromiumLogin({
+      browser: "fake-browser", url: "https://museai.im/chat", timeoutMs: 60_000,
+      spawnImpl,
+      sleepImpl: async () => {},
+      fetchDebug: async () => {
+        fetches += 1
+        if (fetches === 1) {
+          child.exitCode = 0
+          child.emit("exit", 0)
+        }
+        throw new Error("debug port closed")
+      },
+    }),
+    /浏览器已关闭/,
+  )
+  assert.equal(fs.existsSync(profile), false)
+})
+
+test("页面 cookie 无 refresh 时保留 localStorage 里的 refresh", () => {
+  const cred = { refresh: "from-localstorage" }
+  mergePageRefresh(cred, [])
+  assert.equal(cred.refresh, "from-localstorage")
+  mergePageRefresh(cred, [{ name: "refresh_token", value: "from-cookie", domain: ".museai.im" }])
+  assert.equal(cred.refresh, "from-cookie")
 })
 
 test("浏览器启动失败是受控拒绝，不留下未处理 error", async () => {

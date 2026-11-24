@@ -29,19 +29,22 @@ test("旧 token 的 usage 不让刷新后的调用共享失败结果或回写缓
   clearUsageCache()
   t.after(() => clearUsageCache())
   let releaseOld
-  let calls = 0
+  let freshCalls = 0
   const old = computeUsage({
     fetchImpl: usageFetch({ balanceStatus: 401, onBalance: () => new Promise((resolve) => { releaseOld = resolve }) }),
     token: "old-token", accountId: "account",
   })
   // 让旧请求先注册 pending。
   await new Promise((resolve) => setImmediate(resolve))
-  const fresh = computeUsage({ fetchImpl: usageFetch({ balance: 200 }), token: "new-token", accountId: "account" })
-  calls += 1
+  const fresh = computeUsage({
+    fetchImpl: usageFetch({ balance: 200, onBalance: () => { freshCalls += 1 } }),
+    token: "new-token",
+    accountId: "account",
+  })
   releaseOld()
   assert.equal((await fresh).windows[0].limit, 200)
   await assert.rejects(old, (error) => error.status === 401)
-  assert.equal(calls, 1)
+  assert.equal(freshCalls, 1)
 })
 
 test("加入 usage single-flight 的每个调用方都收到套餐回调", async (t) => {
@@ -71,11 +74,42 @@ test("清理后完成的旧 usage 不能重新写入缓存，也不删除替代�
   let freshCalls = 0
   const fetchFresh = usageFetch({ balance: 200, onBalance: () => { freshCalls += 1 } })
   const fresh = computeUsage({ fetchImpl: fetchFresh, token: "token", accountId: "account" })
+  assert.equal((await fresh).windows[0].limit, 200)
+  assert.equal(freshCalls, 1)
   releaseOld()
-  await Promise.all([old, fresh])
+  await old
   const cached = await computeUsage({ fetchImpl: fetchFresh, token: "token", accountId: "account" })
   assert.equal(cached.windows[0].limit, 200)
   assert.equal(freshCalls, 1)
+})
+
+test("清理后同 token 的新调用不再加入旧的 pending", async (t) => {
+  clearUsageCache()
+  t.after(() => clearUsageCache())
+  let releaseOld
+  const old = computeUsage({
+    fetchImpl: usageFetch({ balance: 100, onBalance: () => new Promise((resolve) => { releaseOld = resolve }) }),
+    token: "same-token",
+    accountId: "account",
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+  clearUsageCache("account")
+  let freshCalls = 0
+  const fresh = computeUsage({
+    fetchImpl: usageFetch({ balance: 200, onBalance: () => { freshCalls += 1 } }),
+    token: "same-token",
+    accountId: "account",
+  })
+  assert.equal((await fresh).windows[0].limit, 200)
+  assert.equal(freshCalls, 1)
+  releaseOld()
+  await old
+  const cached = await computeUsage({
+    fetchImpl: usageFetch({ balance: 999 }),
+    token: "same-token",
+    accountId: "account",
+  })
+  assert.equal(cached.windows[0].limit, 200)
 })
 
 test("清理后完成的旧套餐不再回写 limiter 回调", async (t) => {

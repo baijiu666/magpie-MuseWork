@@ -60,6 +60,7 @@ export class MuseTranslator {
     this.activeReplyId = ""
     // 上游工具调用（web_search / 画图 / 文件…）直接透传成标准 OpenAI tool_calls。
     this.toolCalls = new Map()
+    this.usedToolIds = new Set()
     this.toolCallCount = 0
     // 非流式：不序列化 SSE 帧，直接把增量累积成 chat.completion。
     this.collect = collect === true
@@ -109,10 +110,12 @@ export class MuseTranslator {
     this.toolCallCount += 1
     const group = textOf(payload.tool_call_group_id)
     const baseId = group || String(data?.id || "") || key
-    // 同一 group 可能包含多个工具调用：首个沿用 group id，后续追加索引避免重复。
-    const id = this.toolCalls.has(baseId) ? `${baseId}#${index}` : baseId
-    const entry = { index, id, name, args: "" }
-    for (const alias of keys.length ? keys : [key]) this.toolCalls.set(alias, entry)
+    // 同一 group 可能包含多个工具调用；已发出过的 id 即使调用已结束也不能复用。
+    const id = this.usedToolIds.has(baseId) ? `${baseId}#${index}` : baseId
+    this.usedToolIds.add(id)
+    const aliases = keys.length ? keys : [key]
+    const entry = { index, id, name, args: "", keys: aliases }
+    for (const alias of aliases) this.toolCalls.set(alias, entry)
     this.start(out)
     out.push(this.delta({ tool_calls: [{ index, id, type: "function", function: { name, arguments: "" } }] }))
   }
@@ -139,7 +142,7 @@ export class MuseTranslator {
   toolEnd(data) {
     const found = this.toolEntryOf(data)
     if (!found) return
-    for (const key of found.keys) {
+    for (const key of found.entry.keys) {
       if (this.toolCalls.get(key) === found.entry) this.toolCalls.delete(key)
     }
   }
@@ -149,13 +152,15 @@ export class MuseTranslator {
     const out = []
     if (this.finished) return out
     this.buffer += String(text ?? "")
+    let start = 0
     let index
-    while ((index = this.buffer.indexOf("\n")) >= 0) {
-      const line = this.buffer.slice(0, index).replace(/\r$/u, "")
-      this.buffer = this.buffer.slice(index + 1)
+    while ((index = this.buffer.indexOf("\n", start)) >= 0) {
+      const line = this.buffer.slice(start, index).replace(/\r$/u, "")
+      start = index + 1
       this.line(line, out)
       if (this.finished) break
     }
+    if (start > 0) this.buffer = this.buffer.slice(start)
     return out
   }
 
@@ -249,7 +254,8 @@ export class MuseTranslator {
         // component.end 的 payload.content 是完整正文；如果前面没收到增量，补一帧。
         const full = textOf(data?.payload?.content)
         const replyId = String(data?.id || "")
-        if (full && !this.replyIds.has(replyId) && !this.replyIds.has(this.activeReplyId)) {
+        const seen = this.replyIds.has(replyId) || (replyId === "" && this.replyIds.has(this.activeReplyId))
+        if (full && !seen) {
           this.start(out)
           this.replyIds.add(replyId)
           out.push(this.delta({ content: full }))
@@ -283,9 +289,10 @@ export class MuseTranslator {
 
   /** 非流式：把 collect 的增量组装成 chat.completion。 */
   toCompletion(model = this.model) {
-    const message = { role: "assistant", content: this.acc.content || "" }
+    const hasTools = this.acc.toolCalls.size > 0
+    const message = { role: "assistant", content: this.acc.content || (hasTools ? null : "") }
     if (this.acc.reasoning) message.reasoning_content = this.acc.reasoning
-    if (this.acc.toolCalls.size) {
+    if (hasTools) {
       message.tool_calls = [...this.acc.toolCalls.entries()]
         .sort(([a], [b]) => a - b)
         .map(([, value]) => value)

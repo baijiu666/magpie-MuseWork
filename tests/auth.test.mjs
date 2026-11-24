@@ -250,7 +250,7 @@ test("续期拒绝 cookie 分隔符，保留合法不透明 token", async () => 
   assert.equal(cookie, "refresh_token=valid-token")
 })
 
-test("同后缀的无 uid token 不误删不同账号，数字 uid 可作为稳定身份", (t) => {
+test("无 uid token 不按后缀合并，数字 uid 可作为稳定身份", (t) => {
   const home = tempHome(t)
   const suffix = "same-suffix"
   for (const [uid, token] of [["a", `opaque-a-${suffix}`], ["b", `opaque-b-${suffix}`]]) {

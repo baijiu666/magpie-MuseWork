@@ -92,7 +92,7 @@ Cookie: refresh_token=<refresh_token>
 
 - 旧的 access_token 立即失效（**实测**：之后再用旧 token 会 `USER_INVALID_TOKEN`）。
 - refresh_token 不轮转；若响应带了新的 `Set-Cookie: refresh_token` 则采纳。
-- 触发：`expires - now < refreshLead`（token 寿命一半，最少 1 分钟、最多 24 小时）。
+- 触发：`expires - now < refreshLead`（剩余寿命的一半，最少 1 分钟、最多 24 小时）。
 - 多账号：`refreshLead` 按最近 30 分钟活跃账号里**最短**的剩余寿命计算，避免长 token 账号掩盖即将过期的账号。
 - 401 → `throw Object.assign(new Error(...), {signIn:"expired"})`；其它错误保持旧 token。
 
@@ -122,7 +122,7 @@ X-Device-ID: <device.id>
 
 - `available === false` 的模型**过滤掉**（服务端会静默降级到 `default_basic`，见 `docs/MODEL-FINGERPRINT.md`）。
 - 全部不可用时退回全部，避免 0 models。
-- 缓存 10 分钟（`catalogCache`）。
+- 成功缓存 10 分钟（`catalogCache`）；目录故障缓存静态兜底 60 秒，避免每个请求重复等待。
 
 ## 5. 对话链路（一次 `/v1/chat/completions` 的完整序列）
 
@@ -269,7 +269,7 @@ Content-Type: application/json
   "reward_steps":[50,100,150,200,300],"already_claimed":false,"granted_credits":50},"result":"ok"}
 ```
 
-映射：`claimed_today`/`!claimable` → `done`；`granted_credits>0` → `claimed`；
+映射：`claimed_today` → `done`；`!claimable` → `inactive`；`granted_credits>0` → `claimed`；
 401 → `failed`。领取后 `today_reward` 变下一档。
 
 ## 8. 宿主侧（Magpie → 插件）
@@ -277,7 +277,8 @@ Content-Type: application/json
 | 请求 | 插件入口 | 说明 |
 |---|---|---|
 | `GET /v1/models` | `provider.models()` + `loader.fetch` | 返回 OpenAI model 列表 |
-| `POST /v1/chat/completions` | `loader.fetch` | 只实现这个和 `/models`，其它 501 |
+| `GET /v1/models/{id}` | `loader.fetch` | 返回单个模型；不存在/不可用 → 404 |
+| `POST /v1/chat/completions` | `loader.fetch` | 只实现这些和 `/models`，其它 501 |
 | `GET /v1/magpie/quotas` | `auth.usage()` | 积分窗口 |
 | 每日调度 | `auth.checkin()` | 北京时间每账号每天一次 |
 
@@ -285,7 +286,7 @@ Content-Type: application/json
 
 | 情况 | 行为 |
 |---|---|
-| `CONCURRENT_SESSION_LIMIT_EXCEEDED`（HTTP 200 + SSE error） | **每账号一个**闸门（`src/semaphore.mjs`，按 JWT uid/账号分桶，limit = `max_concurrent_sessions`）；`maxConcurrency` 取各账号容量之和，账号间可并行。还没发正文时 1s/2s 退避重试，最多 3 次 |
+| `CONCURRENT_SESSION_LIMIT_EXCEEDED`（HTTP 200 + SSE error） | **每账号一个**闸门（`src/semaphore.mjs`，按 JWT uid/账号分桶，limit 优先 `max_concurrent_sessions`，缺失时回退 `max_concurrent_tasks`）。宿主契约里 `maxConcurrency` 是每账号并发，取活跃账号中的最大限额；`maxAccounts` 取活跃账号数。还没发正文时 1s/2s 退避重试，最多 3 次 |
 | 流静默 | 120 秒没有上游字节 → 504 `upstream_timeout`，中止上游并删除会话 |
 | 下游慢 | 输出队列满时暂停读取上游，避免整段回答堆在内存；继续读取后自动恢复 |
 | `401` / `USER_INVALID_TOKEN` | 标记 `session_expired`，宿主换号或要求重登 |

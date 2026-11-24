@@ -13,6 +13,7 @@
 //   POST /api/v1/daily-rewards/claim  → 同样的字段 + {already_claimed,granted_credits}
 // 领取后 today_reward 变成「下一次」的奖励（D1 50 → D2 100）。
 
+import { remember } from "./cache.mjs"
 import { BASE, PATHS } from "./constants.mjs"
 import { httpError, upstreamError } from "./errors.mjs"
 import { authHeaders, jsonHeaders, requestJson, unwrap } from "./http.mjs"
@@ -48,6 +49,7 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
   const key = String(accountId || token || "").slice(-64)
   const hit = cache.get(key)
   if (hit && Date.now() - hit.at < USAGE_TTL) {
+    remember(cache, key, hit)
     // 命中缓存也要把套餐并发上限交给调用方，否则新插件实例 60s 内闸门还是默认 1。
     if (hit.subscription && typeof onSubscription === "function") onSubscription(hit.subscription)
     return hit.value
@@ -55,7 +57,7 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
   const generation = generations.get(key) || 0
   // 续期前后的 token 不能共用一次请求：旧 token 的 401 不能误伤新登录态。
   const inflight = pending.get(key)
-  if (inflight?.token === token) {
+  if (inflight?.token === token && inflight.generation === generation) {
     const value = await inflight.task
     if ((generations.get(key) || 0) === inflight.generation
         && inflight.subscription && typeof onSubscription === "function") {
@@ -111,10 +113,9 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
     const { value, subscription } = await task
     record.subscription = subscription
     // 签到/主动清理之后完成的旧请求，不能把过期余额或旧套餐重新写回。
-    if ((generations.get(key) || 0) === generation) {
+    if ((generations.get(key) || 0) === generation && pending.get(key) === record) {
       if (subscription && typeof onSubscription === "function") onSubscription(subscription)
-      cache.set(key, { at: Date.now(), value, subscription })
-      if (cache.size > 64) cache.delete(cache.keys().next().value)
+      remember(cache, key, { at: Date.now(), value, subscription })
     }
     return value
   } finally {

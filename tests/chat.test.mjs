@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { buildContent, reasoningEffortOf, timezoneOf } from "../src/chat.mjs"
+import { buildContent, reasoningEffortOf, requestChat, timezoneOf } from "../src/chat.mjs"
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 
@@ -59,6 +59,16 @@ test("多张图片总计超限时拒绝", () => {
   )
 })
 
+test("不支持的图片 URL 明确报错，不静默丢图", () => {
+  assert.throws(
+    () => buildContent([{
+      role: "user",
+      content: [{ type: "image_url", image_url: { url: "blob:https://example.com/1" } }],
+    }]),
+    /图片 URL 不受支持/,
+  )
+})
+
 test("过长的 http 图片 URL 被拒绝", () => {
   assert.throws(
     () => buildContent([{
@@ -75,6 +85,19 @@ test("http(s) 图片 → image.source.url", () => {
     content: [{ type: "image_url", image_url: "https://example.com/a.png" }],
   }])
   assert.equal(content[0].image.source.url, "https://example.com/a.png")
+})
+
+test("助手历史 tool_calls 会以文本回放", () => {
+  const content = buildContent([
+    { role: "user", content: "查一下" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ function: { name: "web_search", arguments: '{"q":"x"}' } }],
+    },
+    { role: "tool", content: "结果" },
+  ])
+  assert.match(content[0].text, /【助手】\n调用 web_search\(\{"q":"x"\}\)/)
 })
 
 test("tool 消息带【工具结果】", () => {
@@ -109,6 +132,16 @@ test("reasoningEffortOf 认多种写法", () => {
   assert.equal(reasoningEffortOf({ providerOptions: { musework: { reasoningEffort: "extra-high" } } }), "extra_high")
   assert.equal(reasoningEffortOf({}), "medium")
   assert.equal(reasoningEffortOf({ reasoning_effort: "unknown" }), "medium")
+})
+
+test("连接超时映射为 504 upstream_timeout", async () => {
+  const waitAbort = (_url, init) => new Promise((resolve, reject) => {
+    init.signal?.addEventListener("abort", () => reject(init.signal.reason), { once: true })
+  })
+  await assert.rejects(
+    requestChat(waitAbort, { token: "t", payload: {}, connectTimeoutMs: 20 }),
+    (error) => error.status === 504 && error.idle === true,
+  )
 })
 
 test("timezoneOf 返回合法 IANA 名称或空串", () => {

@@ -41,12 +41,12 @@ export class SSELines {
   }
 
   finish() {
-    if (!this.buffer) return []
+    if (!this.buffer) return this.flush()
     const line = this.buffer.replace(/\r$/u, "")
     this.buffer = ""
     if (line.startsWith("event:")) this.event = line.slice(6).trim()
     else if (line.startsWith("data:")) this.data.push(line.slice(5).trimStart())
-    else if (!line.startsWith(":") && !line.startsWith("id:")) return []
+    // 注释 / id / 未知字段都忽略，但不能丢掉已经累积的事件。
     return this.flush()
   }
 

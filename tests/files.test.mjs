@@ -14,3 +14,13 @@ test("SSELines 处理 CRLF、分片、多行 data 与无末尾空行", () => {
   assert.deepEqual(parser.finish(), [{ event: "final", data: "end" }])
   assert.deepEqual(parser.finish(), [])
 })
+
+test("SSELines.finish 不丢只有换行/未知尾字段结束的事件", () => {
+  const withNewline = new SSELines()
+  assert.deepEqual(withNewline.push("event: one\ndata: 1\n"), [])
+  assert.deepEqual(withNewline.finish(), [{ event: "one", data: "1" }])
+
+  const unknownTail = new SSELines()
+  assert.deepEqual(unknownTail.push("event: two\ndata: 2\nunknown: field"), [])
+  assert.deepEqual(unknownTail.finish(), [{ event: "two", data: "2" }])
+})

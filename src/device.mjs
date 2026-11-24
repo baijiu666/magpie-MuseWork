@@ -66,34 +66,29 @@ export function loadDevice(env = process.env) {
   const file = path.join(dir, "musework-device.json")
   const existing = readJsonFile(file)
   const id = typeof existing?.id === "string" ? existing.id.trim() : ""
-  if (id && id.length <= 128 && !/[\r\n]/.test(id)) {
-    return {
-      id,
-      name: typeof existing?.name === "string" ? existing.name : os.hostname(),
-      username: typeof existing?.username === "string" ? existing.username : safeUsername(),
-      created: existing?.created ?? 0,
+  if (/^[A-Za-z0-9._-]{1,128}$/u.test(id)) {
+    const device = { id, created: existing?.created ?? 0 }
+    // 旧版本曾写入主机名/用户名；保留 id，但清掉无用的机器 PII。
+    if ("name" in existing || "username" in existing) {
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, `${JSON.stringify(device, null, 2)}\n`, { mode: 0o600 })
+        fs.chmodSync(file, 0o600)
+      } catch {}
     }
+    return device
   }
 
   const device = {
     id: randomId(12),
-    name: safeHostname(),
-    username: safeUsername(),
     created: Date.now(),
   }
   try {
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(file, `${JSON.stringify(device, null, 2)}\n`, { mode: 0o600 })
+    fs.chmodSync(file, 0o600)
   } catch {
     // 写不进去也照常返回：设备标记丢了只会换一个 id，不影响登录。
   }
   return device
-}
-
-function safeHostname() {
-  try { return os.hostname() } catch { return "magpie" }
-}
-
-function safeUsername() {
-  try { return os.userInfo().username } catch { return "" }
 }

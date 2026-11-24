@@ -10,6 +10,7 @@
 // 免费账号的 quota.max_concurrent_tasks = 1（subscription）。
 
 import { raceAbort } from "./async.mjs"
+import { remember } from "./cache.mjs"
 import { API_BASE, BASE, FALLBACK_MODELS, PATHS, PROVIDER, SDK } from "./constants.mjs"
 import { httpError, upstreamError } from "./errors.mjs"
 import { authHeaders, requestJson, unwrap } from "./http.mjs"
@@ -65,6 +66,7 @@ export function modelEntry(raw) {
     free: false,
     api: { id, url: API_BASE, npm: SDK },
     status: "active",
+    available: raw?.available !== false,
     headers: {},
     options: {},
     limit: {},
@@ -150,13 +152,17 @@ let agentGeneration = 0
 export async function resolveAgentChannel(fetchImpl, { token, device, signal, cacheKey = "" } = {}) {
   const key = cacheKey || String(token || "").slice(-24)
   const hit = agentCache.get(key)
-  if (hit && Date.now() - hit.at < AGENT_TTL) return hit.value
+  if (hit && Date.now() - hit.at < AGENT_TTL) {
+    remember(agentCache, key, hit)
+    return hit.value
+  }
   // single-flight：并发请求共用同一个 GET /agents，不再各打一次。
   const pending = agentPending.get(key)
   if (pending) return raceAbort(pending, signal)
   const generation = agentGeneration
 
-  const task = (async () => {
+  let task
+  task = (async () => {
     const url = new URL(PATHS.agents, BASE)
     url.searchParams.set("specialty", "all")
     const { response, body } = await requestJson(fetchImpl, url.toString(), {
@@ -181,12 +187,11 @@ export async function resolveAgentChannel(fetchImpl, { token, device, signal, ca
     if (!agentId) throw upstreamError("MuseWork 智能体缺少 agent_id", 502, { internal: true })
     const value = { agentId, channelId: String(channel.channel_id) }
     if (generation === agentGeneration) {
-      agentCache.set(key, { at: Date.now(), value })
-      if (agentCache.size > 64) agentCache.delete(agentCache.keys().next().value)
+      remember(agentCache, key, { at: Date.now(), value })
     }
     return value
   })().finally(() => {
-    agentPending.delete(key)
+    if (agentPending.get(key) === task) agentPending.delete(key)
   })
   agentPending.set(key, task)
   return raceAbort(task, signal)
@@ -195,6 +200,7 @@ export async function resolveAgentChannel(fetchImpl, { token, device, signal, ca
 export function clearAgentCache() {
   agentGeneration += 1
   agentCache.clear()
+  agentPending.clear()
 }
 
 /** 套餐：GET /api/v1/subscription → quota.max_concurrent_tasks / tier_label / daily_credits */

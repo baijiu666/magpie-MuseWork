@@ -134,4 +134,5 @@ test("fetchCatalog 全部不可用时退回全部（避免 0 models）", async (
 
   const { models } = await fetchCatalog(fetchImpl, { token: "t", device: { id: "d" } })
   assert.deepEqual(Object.keys(models), ["gpt-6-astra"])
+  assert.equal(models["gpt-6-astra"].available, false)
 })

@@ -36,11 +36,18 @@ export function upstreamError(message, status = 0, extra = {}) {
   return new ApiError(message, { status, ...extra })
 }
 
+const AUTH_CODE = /INVALID_TOKEN|TOKEN_EXPIRED|SESSION_EXPIRED|UNAUTHORIZED|LOGIN_REQUIRED|INVALID_CREDENTIALS|WRONG_PASSWORD/
+
+function isAuthCode(code) {
+  return AUTH_CODE.test(String(code || "").toUpperCase())
+}
+
 export function isAuthFailure(error) {
   if (error?.sessionExpired) return true
-  if (Number(error?.status) === 401) return true
-  const code = String(error?.upstreamCode || error?.code || "").toUpperCase()
-  return /INVALID_TOKEN|TOKEN_EXPIRED|UNAUTHORIZED|SESSION_EXPIRED|LOGIN_REQUIRED/.test(code)
+  const code = String(error?.upstreamCode || error?.code || "")
+  // 有业务码时以业务码为准；FEATURE_DISABLED 之类的 401 不是登录失效。
+  if (code) return isAuthCode(code)
+  return Number(error?.status) === 401
 }
 
 /**
@@ -52,8 +59,7 @@ export function upstreamStatus(code, status = 0) {
   const declared = Number(status) || 0
   const key = String(code || "").toUpperCase()
   if (key) {
-    if (/INVALID_TOKEN|TOKEN_EXPIRED|UNAUTHORIZED|SESSION_EXPIRED|LOGIN_REQUIRED/.test(key)) return 401
-    if (/INVALID_CREDENTIALS|WRONG_PASSWORD/.test(key)) return 401
+    if (isAuthCode(key)) return 401
     if (/ACCOUNT_BANNED|ACCOUNT_DISABLED|FORBIDDEN|PERMISSION_DENIED|NO_PERMISSION/.test(key)) return 403
     if (/PLAN_REQUIRED|SUBSCRIPTION_REQUIRED/.test(key)) return 403
     if (/INSUFFICIENT_CREDITS|QUOTA_EXHAUSTED|BALANCE_NOT_ENOUGH/.test(key)) return 402
@@ -105,7 +111,6 @@ export function chatErrorStatus(error) {
   return status >= 500 ? status : 502
 }
 
-const AUTH_CODE = /INVALID_TOKEN|TOKEN_EXPIRED|SESSION_EXPIRED|UNAUTHORIZED|LOGIN_REQUIRED|INVALID_CREDENTIALS|WRONG_PASSWORD/
 // 没有业务码时只能看原文，但至少要把 "Please sign in again" 这类认出来。
 const AUTH_TEXT = /unauthor|sign[\s-]?in|log[\s-]?in|登录|凭据|credential|token|session|expired/i
 
@@ -118,7 +123,7 @@ export function signInHeaders(error) {
   if (status !== 401 && status !== 403) return {}
   if (error?.sessionExpired || error?.accountDisabled) return {}
   const code = String(error?.upstreamCode || error?.code || "")
-  if (AUTH_CODE.test(code.toUpperCase())) return {}
+  if (isAuthCode(code)) return {}
   if (status === 401 && (AUTH_TEXT.test(code) || AUTH_TEXT.test(String(error?.message || "")))) return {}
   // 403（套餐/权限/审核）或没有鉴权语义的 401：保持登录态，别换号。
   return { "X-Magpie-Sign-In": "kept" }
@@ -142,7 +147,7 @@ export function errorResponse(message, status, code, headers = {}) {
 export function businessError(code, message, { status = 0, prefix = "MuseWork" } = {}) {
   const error = upstreamError(`${prefix} 上游返回 ${code || status || "错误"}：${message}`, upstreamStatus(code, status), { upstreamCode: code })
   const upper = String(code).toUpperCase()
-  if (/INVALID_TOKEN|TOKEN_EXPIRED|SESSION_EXPIRED|UNAUTHORIZED|LOGIN_REQUIRED/.test(upper)) error.sessionExpired = true
+  if (isAuthCode(upper)) error.sessionExpired = true
   if (/ACCOUNT_BANNED|ACCOUNT_DISABLED/.test(upper)) error.accountDisabled = true
   if (/AUDIT/.test(upper)) error.audit = true
   return error

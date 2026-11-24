@@ -15,6 +15,8 @@ import { join } from "node:path"
 import { sleep } from "./async.mjs"
 import { normalizeCredential, refreshAccess } from "./auth.mjs"
 
+const findBrowserCache = new Map()
+
 const WIN_REGISTRY_BROWSERS = [
   "chrome.exe",
   "msedge.exe",
@@ -130,16 +132,39 @@ export function findBrowser(
   lookup = registryAppPath,
   exists = existsSync,
 ) {
+  const cacheable = lookup === registryAppPath && exists === existsSync
+  const cacheKey = JSON.stringify([
+    platformName,
+    env.MAGPIE_MUSEWORK_BROWSER || "",
+    env.PATH || "",
+    env.LOCALAPPDATA || "",
+    env.APPDATA || "",
+    env.PROGRAMFILES || "",
+    env["PROGRAMFILES(X86)"] || env["ProgramFiles(x86)"] || "",
+  ])
+  if (cacheable && findBrowserCache.has(cacheKey)) {
+    const cached = findBrowserCache.get(cacheKey)
+    if (cached && exists(cached)) return cached
+    findBrowserCache.delete(cacheKey)
+  }
+
   const plain = browserCandidates(platformName, env)
-  const hit = plain.find((file) => exists(file))
-  if (hit) return hit
-  if (platformName === "win32") {
+  let result = plain.find((file) => exists(file)) || ""
+  if (!result && platformName === "win32") {
     for (const exe of WIN_REGISTRY_BROWSERS) {
       const found = lookup(exe)
-      if (found) return found
+      if (found) {
+        result = found
+        break
+      }
     }
   }
-  return ""
+  // 只缓存命中结果；未安装浏览器/临时注册表故障不能被永久缓存。
+  if (cacheable && result) {
+    if (findBrowserCache.size >= 16) findBrowserCache.delete(findBrowserCache.keys().next().value)
+    findBrowserCache.set(cacheKey, result)
+  }
+  return result
 }
 
 /** 解析 localStorage.musa_auth（纯函数，方便测试）。 */
@@ -319,6 +344,13 @@ export function refreshTokenOf(cookies) {
   return ""
 }
 
+/** 页面 cookie 里的 refresh 只在新值非空时覆盖 localStorage 里的值。 */
+export function mergePageRefresh(cred, cookies) {
+  const token = refreshTokenOf(cookies)
+  if (cred && token) cred.refresh = token
+  return cred
+}
+
 /**
  * 读登录态；没有就返回 null。
  * 优先 **浏览器级** Storage.getCookies（不 attach 页面、不碰 Runtime 域），
@@ -374,7 +406,7 @@ async function readLoginState(port, { fetchImpl = fetch, device, signal, cdpTime
     try {
       await client.send("Network.enable")
       const cookies = await client.send("Network.getAllCookies")
-      cred.refresh = refreshTokenOf(cookies?.cookies)
+      mergePageRefresh(cred, cookies?.cookies)
     } catch {}
     return cred
   } finally {
@@ -401,14 +433,18 @@ export async function chromiumLogin({
     url,
   ], { stdio: "ignore" })
   let spawnError = null
+  let done = false
   const childController = new AbortController()
   const failStartup = (error) => {
     spawnError ||= error instanceof Error ? error : new Error("浏览器未能启动")
     childController.abort(spawnError)
   }
   child.once("error", failStartup)
-  child.once("exit", (code) => {
-    if (code) failStartup(new Error(`浏览器启动失败（退出码 ${code}）`))
+  child.once("exit", (code, signal) => {
+    if (done) return
+    failStartup(new Error(code === 0
+      ? "浏览器已关闭，登录未完成"
+      : `浏览器已关闭（退出码 ${code ?? signal ?? "unknown"}），登录未完成`))
   })
   const timeout = AbortSignal.timeout(timeoutMs + 20_000)
   const deadlineSignal = AbortSignal.any([signal, timeout, childController.signal].filter(Boolean))
@@ -434,7 +470,10 @@ export async function chromiumLogin({
       try { cred = await readLoginState(port, { fetchImpl, device, signal: deadlineSignal, cdpTimeoutMs, pageUrl: url, fetchDebug }) } catch (error) {
         if (deadlineSignal.aborted) failIfAborted()
       }
-      if (cred) return cred
+      if (cred) {
+        done = true
+        return cred
+      }
       await sleepImpl(2000, deadlineSignal)
     }
     throw new Error(`等待登录超时（${Math.max(1, Math.round(timeoutMs / 60_000))} 分钟）`)

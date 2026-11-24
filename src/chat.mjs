@@ -9,7 +9,7 @@
 
 import { sleep } from "./async.mjs"
 import { BASE, PATHS, REASONING_EFFORTS } from "./constants.mjs"
-import { chatErrorStatus, errorCode, httpError, upstreamError } from "./errors.mjs"
+import { chatErrorStatus, errorCode, httpError, isAuthFailure, upstreamError } from "./errors.mjs"
 import { authHeaders, jsonHeaders, readLimitedText, requestJson, unwrap } from "./http.mjs"
 import { MuseTranslator } from "./translate.mjs"
 
@@ -55,7 +55,7 @@ function parseImageUrl(url) {
     }
     return { source: { url: text }, bytes: 0 }
   }
-  return null
+  throw upstreamError("图片 URL 不受支持（只接受 data:image 或 http/https）", 400, { code: "invalid_request" })
 }
 
 /**
@@ -252,19 +252,26 @@ const ERROR_BODY_MAX_BYTES = 64 * 1024
 async function pumpStream({ reader, translator, onFrames, onError, idleMs = STREAM_IDLE_MS, onIdle, beforeRead }) {
   const decoder = new TextDecoder()
   let idleTimer = null
-  let rejectIdle = null
-  const idle = idleMs > 0 ? new Promise((_, reject) => { rejectIdle = reject }) : null
+  let idle = null
   const armIdle = () => {
     clearTimeout(idleTimer)
-    if (!idle) return
-    idleTimer = setTimeout(() => {
-      const error = upstreamError(`MuseWork 上游超过 ${Math.round(idleMs / 1000)} 秒没有返回数据`, 504, { idle: true })
-      try { onIdle?.(error) } catch {}
-      rejectIdle(error)
-    }, idleMs)
+    idle = null
+    if (idleMs <= 0) return
+    const label = idleMs >= 1000 ? `${Math.round(idleMs / 1000)} 秒` : `${idleMs} 毫秒`
+    idle = new Promise((_, reject) => {
+      idleTimer = setTimeout(() => {
+        const error = upstreamError(`MuseWork 上游超过 ${label}没有返回数据`, 504, { idle: true })
+        reject(error)
+        try { onIdle?.(error) } catch {}
+      }, idleMs)
+    })
   }
   try {
     while (!translator.done) {
+      // 客户端背压等待不属于上游静默：暂停读取时必须停止 idle 计时。
+      clearTimeout(idleTimer)
+      idleTimer = null
+      idle = null
       await beforeRead?.()
       if (translator.done) break
       armIdle()
@@ -299,22 +306,35 @@ async function pumpStream({ reader, translator, onFrames, onError, idleMs = STRE
 }
 
 /** POST /api/v1/chat/completions（返回原始 Response）；连接超时 30s，正文流不设总超时。 */
-export async function requestChat(fetchImpl, { token, device, payload, signal } = {}) {
+export async function requestChat(fetchImpl, {
+  token, device, payload, signal, connectTimeoutMs = 30_000,
+} = {}) {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(new Error("连接超时")), 30_000)
+  const timer = setTimeout(
+    () => controller.abort(upstreamError("MuseWork 上游连接超时", 504, { idle: true })),
+    connectTimeoutMs,
+  )
   timer.unref?.()
   const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
   try {
-    const response = await fetchImpl(`${BASE}${PATHS.chat}`, {
-      method: "POST",
-      headers: {
-        ...authHeaders(token, device),
-        "Content-Type": "application/json",
-        Accept: "text/event-stream",
-      },
-      body: JSON.stringify(payload),
-      signal: combined,
-    })
+    let response
+    try {
+      response = await fetchImpl(`${BASE}${PATHS.chat}`, {
+        method: "POST",
+        headers: {
+          ...authHeaders(token, device),
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
+        body: JSON.stringify(payload),
+        signal: combined,
+      })
+    } catch (error) {
+      if (controller.signal.aborted && !signal?.aborted) {
+        throw controller.signal.reason instanceof Error ? controller.signal.reason : error
+      }
+      throw error
+    }
     if (!response.ok) {
       const text = await readLimitedText(response, ERROR_BODY_MAX_BYTES).catch(() => "")
       let parsed = null
@@ -351,6 +371,9 @@ export async function museChat({
   signal,
   onDone,
   idleMs = STREAM_IDLE_MS,
+  retryBaseMs = 1000,
+  clientStallMs = 5 * 60_000,
+  onAuthFailure,
 }) {
   const content = preparedContent ?? buildContent(body?.messages)
   if (!content.length) throw upstreamError("messages 不能为空", 400, { code: "invalid_request" })
@@ -392,16 +415,32 @@ export async function museChat({
     }
   }
 
+  let authFailure = null
+  const notifyAuthFailure = (error) => {
+    if (!error || !isAuthFailure(error)) return
+    try { onAuthFailure?.(error) } catch {}
+  }
+
   if (!stream) {
+    const collectController = new AbortController()
+    const collectSignal = signal
+      ? AbortSignal.any([signal, collectController.signal])
+      : collectController.signal
     try {
       for (let attempt = 1; ; attempt += 1) {
         try {
-          const { session, response } = await openTurn()
+          const { session, response } = await openTurn(collectSignal)
           // collect 模式：不序列化 SSE 帧，直接累积成 chat.completion。
           const translator = new MuseTranslator(modelKey, { collect: true })
           const reader = response.body.getReader()
           try {
-            await pumpStream({ reader, translator, onFrames: () => {}, idleMs })
+            await pumpStream({
+              reader,
+              translator,
+              onFrames: () => {},
+              idleMs,
+              onIdle: (error) => collectController.abort(error),
+            })
           } finally {
             try { await reader.cancel() } catch {}
             await deleteSession(fetchImpl, { token, device, sessionId: session.sessionId })
@@ -413,14 +452,16 @@ export async function museChat({
         } catch (error) {
           // 非流式：整轮都没往外发，重试永远安全。
           if (isConcurrencyLimit(error) && attempt < MAX_ATTEMPTS && !signal?.aborted) {
-            await sleep(1000 * attempt, signal)
+            await sleep(retryBaseMs * attempt, signal)
             continue
           }
+          if (isAuthFailure(error)) authFailure = error
           throw error
         }
       }
     } finally {
       release()
+      notifyAuthFailure(authFailure)
     }
   }
 
@@ -433,23 +474,29 @@ export async function museChat({
   let cancelled = false
   let activeReader = null
 
-  const openTurnWithRetry = async (attempt = 1, activeSignal = turnSignal()) => {
-    try {
-      if (cancelled) turnController.abort(new Error("客户端已取消"))
-      activeSignal.throwIfAborted()
-      return await openTurn(activeSignal)
-    } catch (error) {
-      if (isConcurrencyLimit(error) && attempt < MAX_ATTEMPTS && !cancelled && !activeSignal?.aborted) {
-        await sleep(1000 * attempt, activeSignal)
-        return openTurnWithRetry(attempt + 1, activeSignal)
+  // attempt = 已尝试的 turn 数；所有路径共享同一个 1s/2s 预算，最多 3 个 turn。
+  let attempt = 1
+  const openNextTurn = async () => {
+    while (true) {
+      const activeSignal = turnSignal()
+      try {
+        if (cancelled) turnController.abort(new Error("客户端已取消"))
+        activeSignal.throwIfAborted()
+        return await openTurn(activeSignal)
+      } catch (error) {
+        if (isConcurrencyLimit(error) && attempt < MAX_ATTEMPTS && !cancelled && !activeSignal.aborted) {
+          await sleep(retryBaseMs * attempt, activeSignal)
+          attempt += 1
+          continue
+        }
+        throw error
       }
-      throw error
     }
   }
 
   let turn
   try {
-    turn = await openTurnWithRetry()
+    turn = await openNextTurn()
   } catch (error) {
     release()
     throw error
@@ -480,10 +527,20 @@ export async function museChat({
         if (cancelled || controller.desiredSize === null || controller.desiredSize > 0) {
           return Promise.resolve()
         }
-        return new Promise((resolve) => { demandResolve = resolve })
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            demandResolve = null
+            const error = upstreamError("客户端长时间未读取响应，已中止本轮", 504, { idle: true })
+            try { turnController.abort(error) } catch {}
+            reject(error)
+          }, clientStallMs)
+          demandResolve = () => {
+            clearTimeout(timer)
+            resolve()
+          }
+        })
       }
       const run = async () => {
-        let attempt = 1
         try {
           let current = turn
           while (true) {
@@ -516,14 +573,15 @@ export async function museChat({
             }
 
             if (!retry) break
-            attempt += 1
             // 重试前后都检查取消，删除会话期间取消也不能再开新会话。
             if (cancelled) break
-            await sleep(1000 * (attempt - 1), turnSignal())
+            await sleep(retryBaseMs * attempt, turnSignal())
             if (cancelled) break
-            current = await openTurnWithRetry(attempt)
+            attempt += 1
+            current = await openNextTurn()
           }
         } catch (error) {
+          if (isAuthFailure(error)) authFailure = error
           if (!signal?.aborted && !cancelled) {
             try {
               const status = chatErrorStatus(error)
@@ -543,6 +601,7 @@ export async function museChat({
           releaseDemand()
           try { controller.close() } catch {}
           close()
+          notifyAuthFailure(authFailure)
         }
       }
       // start 必须同步完成，pull 才会在消费者读取时触发。

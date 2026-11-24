@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { chatErrorStatus, errorCode, httpError, signInHeaders, upstreamStatus } from "../src/errors.mjs"
+import { businessError, chatErrorStatus, errorCode, httpError, isAuthFailure, signInHeaders, upstreamStatus } from "../src/errors.mjs"
 
 test("upstreamStatus：登录/额度/限流/超时映射", () => {
   assert.equal(upstreamStatus("USER_INVALID_TOKEN"), 401)
@@ -55,6 +55,21 @@ test("httpError：保留 422 与有界的纯文本诊断", () => {
   const openai = httpError(500, { error: { message: "boom" } })
   assert.match(openai.message, /boom/)
   assert.equal(errorCode(openai), "upstream_unavailable")
+})
+
+test("鉴权业务码共用一套判定，登录类错误也标 sessionExpired", () => {
+  for (const code of ["USER_INVALID_TOKEN", "TOKEN_EXPIRED", "INVALID_CREDENTIALS", "WRONG_PASSWORD"]) {
+    assert.equal(upstreamStatus(code), 401)
+    assert.equal(businessError(code, "x").sessionExpired, true)
+    assert.deepEqual(signInHeaders({ status: 401, upstreamCode: code }), {})
+  }
+})
+
+test("isAuthFailure 有业务码时以业务码为准", () => {
+  assert.equal(isAuthFailure({ status: 401 }), true)
+  assert.equal(isAuthFailure({ status: 401, upstreamCode: "FEATURE_DISABLED" }), false)
+  assert.equal(isAuthFailure({ status: 400, upstreamCode: "USER_INVALID_TOKEN" }), true)
+  assert.equal(isAuthFailure({ status: 403, accountDisabled: true }), false)
 })
 
 test("signInHeaders：鉴权问题不标 kept，套餐/权限 403 才标", () => {
