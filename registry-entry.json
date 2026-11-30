@@ -1,5 +1,5 @@
 {
-  "package": "magpie-musework",
+  "package": "@baijiu666/magpie-musework",
   "name": "magpie-MuseWork",
   "providers": [
     "musework"
