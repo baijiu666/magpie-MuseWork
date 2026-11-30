@@ -1,5 +1,3 @@
-// SSE 行解析：只拆事件名与 data；JSON 与业务语义留给调用方。
-
 export class SSELines {
   constructor() {
     this.buffer = ""
@@ -31,7 +29,6 @@ export class SSELines {
     this.buffer = ""
     if (line.startsWith("event:")) this.event = line.slice(6).trim()
     else if (line.startsWith("data:")) this.data.push(line.slice(5).trimStart())
-    // 注释 / id / 未知字段都忽略，但不能丢掉已经累积的事件。
     return this.flush()
   }
 

@@ -1,14 +1,3 @@
-// 模型目录与账号上下文（agent / channel / 套餐额度）。
-//
-// 目录端点：GET /api/v1/sessions/models[?locale=zh-CN]
-//   返回 {data:{models:[{key,name,description,category,available,credit_usage_rate,
-//          supports_images,reasoning_efforts,default_reasoning_effort,is_new}],
-//          default_basic,default_advanced}}
-//
-// 对话前必须拿到 agent_id + channel_id：
-//   GET /api/v1/agents?specialty=all → agents[].channels[].channel_id
-// 免费账号的 quota.max_concurrent_tasks = 1（subscription）。
-
 import { raceAbort } from "./async.mjs"
 import { remember } from "./cache.mjs"
 import { API_BASE, BASE, FALLBACK_MODELS, PATHS, PROVIDER, SDK } from "./constants.mjs"
@@ -33,7 +22,6 @@ function visionOf(raw) {
   return raw?.supports_images === true
 }
 
-/** 静态兜底表（config 钩子用；未登录也要有内容）。和实时目录共用 modelEntry 形状。 */
 export function staticModels() {
   return Object.fromEntries(FALLBACK_MODELS.map((model) => {
     const entry = modelEntry({
@@ -48,13 +36,11 @@ export function staticModels() {
   }))
 }
 
-/** 静态表里的付费模型：Free 套餐不能用。目录不可用时用它挡住静默降级。 */
 export function staticModelNeedsPaidPlan(modelKey) {
   const model = FALLBACK_MODELS.find((item) => item.id === modelKey)
   return Boolean(model) && model.availableOnFreePlan !== true
 }
 
-/** provider.models 返回的单条模型。 */
 export function modelEntry(raw) {
   const id = String(raw?.key ?? raw?.id ?? "").trim()
   if (!id) return null
@@ -68,7 +54,6 @@ export function modelEntry(raw) {
     name: String(raw?.name ?? "").trim() || id,
     ...(String(raw?.description ?? "").trim() ? { description: String(raw.description).trim() } : {}),
     ...(Number.isFinite(rate) ? { rate } : {}),
-    // MuseWork 没有「免费模型」：所有调用都扣积分（credit_usage_rate > 0）。
     free: false,
     api: { id, url: API_BASE, npm: SDK },
     status: "active",
@@ -76,7 +61,6 @@ export function modelEntry(raw) {
     headers: {},
     options: {},
     limit: {},
-    // config 钩子的静态模型走顶层 tool_call/attachment/reasoning；provider.models 走 capabilities。
     tool_call: false,
     attachment: vision,
     reasoning: efforts.length > 0,
@@ -105,11 +89,9 @@ export function modelMapOf(models) {
 function localeOf(value) {
   const text = String(value ?? "").trim()
   if (!text) return ""
-  // 上游用 BCP-47（zh-CN / en-US）；magpie 的 locale 也可能是 zh_CN。
   return text.replace(/_/gu, "-").slice(0, 32)
 }
 
-/** 实时目录：失败抛错，由调用方退回缓存/静态表。 */
 export async function fetchCatalog(fetchImpl, { token, device, locale, signal } = {}) {
   const url = new URL(PATHS.models, BASE)
   const lang = localeOf(locale)
@@ -121,10 +103,6 @@ export async function fetchCatalog(fetchImpl, { token, device, locale, signal } 
     timeoutMs: 20_000,
     maxBytes: 2 * 1024 * 1024,
   })
-  // available:false 的模型会被服务端**静默降级**到默认模型（2026-11-15 实测：
-  // Free 账号选 gpt-6-astra / gpt-6.1-terra / gpt-6.1-sol，会话的 model-selection
-  // 与 model_timing 全是 deepseek-v4-1-flash-261017，billing 也按 deepseek 记）。
-  // 列出来只会让用户以为在用高级模型，所以只保留可用的；全不可用时退回全部。
   const raw = Array.isArray(data?.models) ? data.models : []
   const usable = raw.filter((item) => item?.available !== false)
   const picked = usable.length ? usable : raw
@@ -133,7 +111,6 @@ export async function fetchCatalog(fetchImpl, { token, device, locale, signal } 
   return { models }
 }
 
-/** OpenAI /v1/models 的形状（宿主探测用）。 */
 export function modelsResponse(entries) {
   return new Response(JSON.stringify({
     object: "list",
@@ -147,7 +124,6 @@ export function modelsResponse(entries) {
   }), { status: 200, headers: { "Content-Type": "application/json; charset=utf-8" } })
 }
 
-/** 当前账号的 agent + channel（缓存 5 分钟）。 */
 const agentCache = new Map()
 const agentPending = new Map()
 const AGENT_TTL = 5 * 60_000
@@ -160,7 +136,6 @@ export async function resolveAgentChannel(fetchImpl, { token, device, signal, ca
     remember(agentCache, key, hit)
     return hit.value
   }
-  // single-flight：并发请求共用同一个 GET /agents，不再各打一次。
   const pending = agentPending.get(key)
   if (pending) return raceAbort(pending, signal)
   const generation = agentGeneration
@@ -205,7 +180,6 @@ export function clearAgentCache() {
   agentPending.clear()
 }
 
-/** 套餐：GET /api/v1/subscription → quota.max_concurrent_tasks / tier_label / daily_credits */
 export async function fetchSubscription(fetchImpl, { token, device, signal } = {}) {
   const data = await requestJsonOrThrow(fetchImpl, `${BASE}${PATHS.subscription}`, {
     method: "GET",
@@ -225,7 +199,6 @@ export async function fetchSubscription(fetchImpl, { token, device, signal } = {
   }
 }
 
-/** 余额：GET /api/v1/credits/balance → [{credit_type,total_credits,remaining_credits}] */
 export async function fetchBalance(fetchImpl, { token, device, signal } = {}) {
   const list = await requestJsonOrThrow(fetchImpl, `${BASE}${PATHS.balance}`, {
     method: "GET",
@@ -238,7 +211,6 @@ export async function fetchBalance(fetchImpl, { token, device, signal } = {}) {
   return list.filter((item) => item && typeof item === "object")
 }
 
-/** 把 body.model 归一成上游的 model_key（去掉 provider 前缀）。 */
 export function modelKeyOf(model) {
   return String(model ?? "").trim().replace(/^[^/]+\//u, "")
 }

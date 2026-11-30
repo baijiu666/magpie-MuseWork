@@ -1,5 +1,3 @@
-// 读 JSON 文件：缺失 / 空文件 / 损坏一律返回 null，由调用方决定回退方式，不抛错。
-
 import fs from "node:fs"
 
 export function readJsonFile(file) {

@@ -300,3 +300,57 @@ Content-Type: application/json
 | `scripts/probe.mjs` | 无（走插件自身链路） |
 | `scripts/fingerprint.mjs` | `GET /api/v1/credits/ledger?page=1&page_size=5` 看 `resource_details[].model` |
 | 指纹取证（一次性） | `GET /api/v1/sessions/{id}/model-selection` 看真实 `model_key` |
+
+## 11. 出站请求头与设备标识
+
+桌面端 chat stream service 的请求头顺序：
+
+```
+config.headers（默认空）
+→ X-Device-Type: desktop
+→ X-Device-ID
+→ X-Environment-ID
+→ X-Language
+→ X-Timezone
+→ Accept: text/event-stream
+```
+
+- 2026-11-15 实测：缺任何一个都不影响鉴权。插件仍按这个顺序发，减少风控差异。
+- 插件只发 `X-Device-Type: desktop` 与 `X-Device-ID`。
+- `X-Device-ID` 为空时不发。
+
+设备标识：
+
+- 桌面端 `config.json` 的 `device.id` 是 6 位字母数字，实测 `ZAXfJF`。
+- 服务端只把它当「同一个客户端」的标记，不校验格式。
+- 插件自己生成并持久化一份，文件是 `~/.config/magpie/musework-device.json`，权限 0600。
+- 同一台机器每次登录必须用同一个设备 ID。换设备会影响会话归属与风控画像。
+- 旧版本曾写入主机名与用户名。读取时保留 `id`，清掉这些机器 PII。
+
+## 12. 错误映射
+
+上游错误体形如 `{"code":"BAD_REQUEST","message":"Invalid request. Please check your input."}`，或 `{"code":"USER_INVALID_TOKEN","message":"Invalid or expired token. Please sign in again"}`。
+
+业务码到 HTTP 状态：
+
+| 业务码 | 状态 |
+|---|---|
+| `INVALID_TOKEN`、`TOKEN_EXPIRED`、`SESSION_EXPIRED`、`UNAUTHORIZED`、`LOGIN_REQUIRED`、`INVALID_CREDENTIALS`、`WRONG_PASSWORD` | 401 |
+| `ACCOUNT_BANNED`、`ACCOUNT_DISABLED`、`FORBIDDEN`、`PERMISSION_DENIED`、`NO_PERMISSION`、`PLAN_REQUIRED`、`SUBSCRIPTION_REQUIRED` | 403 |
+| `INSUFFICIENT_CREDITS`、`QUOTA_EXHAUSTED`、`BALANCE_NOT_ENOUGH` | 402 |
+| `MODEL_NOT_FOUND`、`NO_SUCH_MODEL`、`MODEL_UNAVAILABLE` | 404 |
+| `CONCURRENT*`、`CONFLICT*`、`ALREADY_EXISTS` | 409 |
+| `TOO_MANY_REQUESTS`、`RATE_LIMIT*`、`THROTTL*` | 429 |
+| `TIMEOUT`、`DEADLINE_EXCEEDED` | 504 |
+| `BAD_REQUEST`、`INVALID_ARGUMENT`、`INVALID_REQUEST`、`VALIDATION`、`AUDIT`、`CONTENT` | 400（上游声明 422 时保留 422） |
+| `INTERNAL`、`UNAVAILABLE`、`SERVICE_ERROR`、`SERVER_ERROR` | 503 |
+| 其他 | 502 |
+
+规则：
+
+- 通用 `NOT_FOUND`（会话或资源不存在）不是「模型不存在」。落到 502，避免宿主只搁置模型。
+- 端点 404（API 改路径）也改成 502。
+- 403 是套餐或账号状态，不是登录失效。插件原样给宿主，不触发换号或续期。
+- `FEATURE_DISABLED` 这类 401 不是登录失效。插件按业务码判断，不看 HTTP 状态。
+- 非登录问题的 401/403 带 `X-Magpie-Sign-In: kept`，让宿主保留账号。
+- 有业务码时以业务码为准。没有业务码时才看原文里的 `Please sign in again` 等字样。

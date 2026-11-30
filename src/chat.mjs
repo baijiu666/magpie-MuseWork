@@ -1,12 +1,3 @@
-// 对话主链路：建会话 → POST /api/v1/chat/completions → 转 SSE。
-//
-// 上游是**有状态**的智能体：会话里保留历史，content 只放「这一轮用户说了什么」。
-// magpie 每次请求都带完整 messages，所以这里把整段对话压平成一条用户消息
-// （带角色标记），并且**每个请求新建一个会话、结束即删**：
-//   · 不污染用户在 MuseWork 客户端里的会话列表；
-//   · 不同 magpie 会话之间不会串上下文；
-//   · 失败重试天然是干净的一轮。
-
 import { sleep } from "./async.mjs"
 import { BASE, PATHS, REASONING_EFFORTS } from "./constants.mjs"
 import { chatErrorStatus, errorCode, httpError, isAuthFailure, upstreamError } from "./errors.mjs"
@@ -58,10 +49,6 @@ function parseImageUrl(url) {
   throw upstreamError("图片 URL 不受支持（只接受 data:image 或 http/https）", 400, { code: "invalid_request" })
 }
 
-/**
- * OpenAI messages → MuseWork content 块。
- * 纯单轮 user 消息保持原文（不带角色标记）；多轮/系统提示带【角色】前缀。
- */
 export function buildContent(messages) {
   const list = Array.isArray(messages) ? messages.filter((item) => item && typeof item === "object") : []
   const blocks = []
@@ -134,7 +121,6 @@ export function buildContent(messages) {
     }
     flush()
 
-    // 回放上一轮 assistant 的工具调用（否则工具会话的历史只剩结果，模型不知道调了什么）。
     if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
       const calls = message.tool_calls.map((call) => {
         const name = typeof call?.function?.name === "string" && call.function.name ? call.function.name : "tool"
@@ -144,7 +130,6 @@ export function buildContent(messages) {
       if (calls) pieces.push({ type: "text", text: calls })
     }
 
-    // 按原始顺序落块：文本/图片交错时不再把图片统一挪到最后。
     let labelled = false
     for (const piece of pieces) {
       if (piece.type === "image") {
@@ -166,7 +151,6 @@ export function buildContent(messages) {
   return blocks
 }
 
-/** 请求体里各种可能的思考档位写法 → 上游 reasoning_effort。 */
 export function reasoningEffortOf(body, fallback = "medium") {
   const raw = body?.reasoning_effort
     ?? body?.reasoning?.effort
@@ -193,7 +177,6 @@ export function timezoneOf() {
   return cachedTimezone
 }
 
-/** POST /api/v1/sessions */
 export async function createSession(fetchImpl, { token, device, agentId, channelId, modelKey, reasoningEffort, signal } = {}) {
   const data = await requestJsonOrThrow(fetchImpl, `${BASE}${PATHS.sessions}`, {
     method: "POST",
@@ -217,7 +200,6 @@ export async function createSession(fetchImpl, { token, device, agentId, channel
   }
 }
 
-/** 尽力删除会话（可等待；失败吞掉，不影响结果）。5 秒超时，避免卡住闸门。 */
 export async function deleteSession(fetchImpl, { token, device, sessionId } = {}) {
   if (!sessionId) return
   try {
@@ -227,16 +209,14 @@ export async function deleteSession(fetchImpl, { token, device, sessionId } = {}
       timeoutMs: 5_000,
     })
   } catch {
-    // 删不掉不影响本轮结果
   }
 }
 
-/** 并发会话上限：上游回 CONCURRENT_SESSION_LIMIT_EXCEEDED（HTTP 200 + SSE error 帧）。 */
 export function isConcurrencyLimit(error) {
   const code = String(error?.upstreamCode || error?.code || "").toUpperCase()
   if (code) return /CONCURRENT/.test(code)
   const status = Number(error?.status) || 0
-  if (status === 409) return true // 没有业务码的 409：保守按并发处理
+  if (status === 409) return true
   return /CONCURRENT/.test(String(error?.message || ""))
 }
 
@@ -244,11 +224,6 @@ const MAX_ATTEMPTS = 3
 const STREAM_IDLE_MS = 120_000
 const ERROR_BODY_MAX_BYTES = 64 * 1024
 
-/**
- * 读一条 SSE 流并喂给 translator。
- * onError 返回 true 表示“可以重试”，pump 会停止；否则异常继续上抛。
- * 上游超过 idleMs 没发任何字节就中止，避免静默流永久占住账号闸门。
- */
 async function pumpStream({ reader, translator, onFrames, onError, idleMs = STREAM_IDLE_MS, onIdle, beforeRead }) {
   const decoder = new TextDecoder()
   let idleTimer = null
@@ -268,7 +243,6 @@ async function pumpStream({ reader, translator, onFrames, onError, idleMs = STRE
   }
   try {
     while (!translator.done) {
-      // 客户端背压等待不属于上游静默：暂停读取时必须停止 idle 计时。
       clearTimeout(idleTimer)
       idleTimer = null
       idle = null
@@ -305,7 +279,6 @@ async function pumpStream({ reader, translator, onFrames, onError, idleMs = STRE
   }
 }
 
-/** POST /api/v1/chat/completions（返回原始 Response）；连接超时 30s，正文流不设总超时。 */
 export async function requestChat(fetchImpl, {
   token, device, payload, signal, connectTimeoutMs = 30_000,
 } = {}) {
@@ -344,19 +317,10 @@ export async function requestChat(fetchImpl, {
     if (!response.body) throw upstreamError("MuseWork 上游没有返回响应体", 503)
     return response
   } finally {
-    // 头已经回来就撤掉连接计时器；正文可以流很久。
     clearTimeout(timer)
   }
 }
 
-/**
- * 发一轮对话，返回 OpenAI 兼容的 Response。
- * stream=false 时把整条流折叠成 chat.completion。
- *
- * 并发：上游套餐有 max_concurrent_sessions（免费 1）。超过时回
- * CONCURRENT_SESSION_LIMIT_EXCEEDED；这里在**还没往外发任何正文**时
- * 退避重试（1s / 2s），并用 onDone 把账号级闸门释放掉。
- */
 export async function museChat({
   fetchImpl,
   token,
@@ -387,7 +351,6 @@ export async function museChat({
     try { onDone?.() } catch {}
   }
 
-  /** 建会话 + 发请求；任一步失败都删掉刚建的会话。 */
   const openTurn = async (turnSignal = signal) => {
     const session = await createSession(fetchImpl, {
       token, device, agentId, channelId, modelKey, reasoningEffort, signal: turnSignal,
@@ -430,7 +393,6 @@ export async function museChat({
       for (let attempt = 1; ; attempt += 1) {
         try {
           const { session, response } = await openTurn(collectSignal)
-          // collect 模式：不序列化 SSE 帧，直接累积成 chat.completion。
           const translator = new MuseTranslator(modelKey, { collect: true })
           const reader = response.body.getReader()
           try {
@@ -450,7 +412,6 @@ export async function museChat({
             headers: { "Content-Type": "application/json; charset=utf-8" },
           })
         } catch (error) {
-          // 非流式：整轮都没往外发，重试永远安全。
           if (isConcurrencyLimit(error) && attempt < MAX_ATTEMPTS && !signal?.aborted) {
             await sleep(retryBaseMs * attempt, signal)
             continue
@@ -465,16 +426,11 @@ export async function museChat({
     }
   }
 
-  // ── 流式：先开回合，HTTP 层错误保留状态码 ──
-  // 本轮内部取消源：客户端取消响应流时用它 abort 上游 fetch，
-  // 否则上游智能体会继续跑完并扣积分（实测「中断也扣」）。
-  // 整轮共用一个取消源：重试时不能换成一个没接到客户端取消的新控制器。
   const turnController = new AbortController()
   const turnSignal = () => (signal ? AbortSignal.any([signal, turnController.signal]) : turnController.signal)
   let cancelled = false
   let activeReader = null
 
-  // attempt = 已尝试的 turn 数；所有路径共享同一个 1s/2s 预算，最多 3 个 turn。
   let attempt = 1
   const openNextTurn = async () => {
     while (true) {
@@ -509,7 +465,6 @@ export async function museChat({
     release()
   }
 
-  // 下游队列满时不要再从上游读，避免慢客户端把整段回答堆在内存里。
   let demandResolve = null
   const releaseDemand = () => {
     const resolve = demandResolve
@@ -557,7 +512,6 @@ export async function museChat({
                 beforeRead: waitForDemand,
                 onIdle: (error) => turnController.abort(error),
                 onError: (error) => {
-                  // 还没往外发过任何帧 → 可以安全重试；已经发过正文就如实报错。
                   if (!translator.started && !cancelled && !signal?.aborted
                       && isConcurrencyLimit(error) && attempt < MAX_ATTEMPTS) {
                     retry = true
@@ -573,7 +527,6 @@ export async function museChat({
             }
 
             if (!retry) break
-            // 重试前后都检查取消，删除会话期间取消也不能再开新会话。
             if (cancelled) break
             await sleep(retryBaseMs * attempt, turnSignal())
             if (cancelled) break
@@ -604,7 +557,6 @@ export async function museChat({
           notifyAuthFailure(authFailure)
         }
       }
-      // start 必须同步完成，pull 才会在消费者读取时触发。
       run().catch((error) => {
         try { controller.error(error) } catch {}
         releaseDemand()
@@ -615,7 +567,6 @@ export async function museChat({
       releaseDemand()
     },
     cancel() {
-      // 取消立即返回；后台删完旧会话后才释放账号槽位，不阻塞客户端退出。
       cancelled = true
       releaseDemand()
       try { turnController.abort(new Error("客户端已取消")) } catch {}

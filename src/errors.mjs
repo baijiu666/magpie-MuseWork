@@ -1,8 +1,3 @@
-// 错误词表与出口（与 magpie 的 ERROR-CODES.md v1.2 对齐）。
-//
-// 一条错误必须同时说清三件事：HTTP status（宿主怎么路由）、code（程序怎么分支）、
-// message（人和 agent 看到的原文）。三者缺一，用户只会看到「服务异常」。
-
 export const CODES = Object.freeze({
   signInRequired: "sign_in_required",
   sessionExpired: "session_expired",
@@ -31,7 +26,6 @@ export class ApiError extends Error {
   }
 }
 
-/** 上游/插件错误统一入口：status 决定宿主换号还是退避。 */
 export function upstreamError(message, status = 0, extra = {}) {
   return new ApiError(message, { status, ...extra })
 }
@@ -45,16 +39,10 @@ function isAuthCode(code) {
 export function isAuthFailure(error) {
   if (error?.sessionExpired) return true
   const code = String(error?.upstreamCode || error?.code || "")
-  // 有业务码时以业务码为准；FEATURE_DISABLED 之类的 401 不是登录失效。
   if (code) return isAuthCode(code)
   return Number(error?.status) === 401
 }
 
-/**
- * MuseWork 的业务错误码 → HTTP status。
- * 上游错误体形如 {"code":"BAD_REQUEST","message":"Invalid request. Please check your input."}，
- * 或 {"code":"USER_INVALID_TOKEN","message":"Invalid or expired token. Please sign in again"}。
- */
 export function upstreamStatus(code, status = 0) {
   const declared = Number(status) || 0
   const key = String(code || "").toUpperCase()
@@ -64,8 +52,6 @@ export function upstreamStatus(code, status = 0) {
     if (/PLAN_REQUIRED|SUBSCRIPTION_REQUIRED/.test(key)) return 403
     if (/INSUFFICIENT_CREDITS|QUOTA_EXHAUSTED|BALANCE_NOT_ENOUGH/.test(key)) return 402
     if (/MODEL_NOT_FOUND|NO_SUCH_MODEL|MODEL_UNAVAILABLE/.test(key)) return 404
-    // 通用 NOT_FOUND（会话/资源不存在）不能当「模型不存在」：404 会让宿主只搁置模型。
-    // 落进最后的 502 桶。
     if (/CONCURRENT|CONFLICT|ALREADY_EXISTS/.test(key)) return 409
     if (/TOO_MANY_REQUESTS|RATE_LIMIT|RATE_LIMITED|THROTTL/.test(key)) return 429
     if (/TIMEOUT|DEADLINE_EXCEEDED/.test(key)) return 504
@@ -97,12 +83,10 @@ export function errorCode(error) {
   return CODES.upstreamError
 }
 
-/** 宿主判据：插件内部的语义 → magpie 认识的状态码。 */
 export function chatErrorStatus(error) {
   const status = Number(error?.status) || 0
   if (error?.audit) return 400
   if (status === 401) return 401
-  // 403 是「套餐/账号状态」不是登录失效：原样给宿主，别触发换号/续期。
   if (status === 403) return 403
   if (status === 402) return 402
   if (status === 409) return 409
@@ -111,13 +95,8 @@ export function chatErrorStatus(error) {
   return status >= 500 ? status : 502
 }
 
-// 没有业务码时只能看原文，但至少要把 "Please sign in again" 这类认出来。
 const AUTH_TEXT = /unauthor|sign[\s-]?in|log[\s-]?in|登录|凭据|credential|token|session|expired/i
 
-/**
- * 非登录问题的 401/403：告诉宿主「别把账号标成失效」。
- * 优先看业务码；没有码或码不认识时再看原文。
- */
 export function signInHeaders(error) {
   const status = Number(error?.status) || 0
   if (status !== 401 && status !== 403) return {}
@@ -125,7 +104,6 @@ export function signInHeaders(error) {
   const code = String(error?.upstreamCode || error?.code || "")
   if (isAuthCode(code)) return {}
   if (status === 401 && (AUTH_TEXT.test(code) || AUTH_TEXT.test(String(error?.message || "")))) return {}
-  // 403（套餐/权限/审核）或没有鉴权语义的 401：保持登录态，别换号。
   return { "X-Magpie-Sign-In": "kept" }
 }
 
@@ -143,7 +121,6 @@ export function errorResponse(message, status, code, headers = {}) {
   })
 }
 
-/** HTTP 与 SSE 共用的业务错误，避免鉴权/审核语义分叉。 */
 export function businessError(code, message, { status = 0, prefix = "MuseWork" } = {}) {
   const error = upstreamError(`${prefix} 上游返回 ${code || status || "错误"}：${message}`, upstreamStatus(code, status), { upstreamCode: code })
   const upper = String(code).toUpperCase()
@@ -153,7 +130,6 @@ export function businessError(code, message, { status = 0, prefix = "MuseWork" }
   return error
 }
 
-/** 上游 HTTP 错误体 → ApiError（保留上游原文，R7）。 */
 export function httpError(status, body, prefix = "MuseWork") {
   const info = body && typeof body === "object" ? body : {}
   const code = typeof info.code === "string" ? info.code : ""
@@ -167,7 +143,6 @@ export function httpError(status, body, prefix = "MuseWork") {
           ? body.trim().slice(0, 4096)
           : `HTTP ${status}`
   const error = businessError(code, message, { status, prefix })
-  // 端点 404（API 改路径）不是「模型不存在」；404 会让宿主只搁置模型，改成上游故障。
   if (error.status === 404 && !/MODEL_NOT_FOUND|NO_SUCH_MODEL|MODEL_UNAVAILABLE/i.test(code)) error.status = 502
   return error
 }
