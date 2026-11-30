@@ -6,7 +6,7 @@
 // 缺任何一个都不影响鉴权（2026-11-15 实测），但保持一致可以少踩风控。
 
 import { abortError } from "./async.mjs"
-import { ApiError, upstreamError } from "./errors.mjs"
+import { ApiError, httpError, upstreamError } from "./errors.mjs"
 
 const DEFAULT_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024
@@ -103,6 +103,13 @@ export async function requestJson(fetchImpl, url, {
   } finally {
     cleanup()
   }
+}
+
+/** 发 JSON 请求；HTTP 非 2xx 转成 ApiError，成功时返回解包后的 data。 */
+export async function requestJsonOrThrow(fetchImpl, url, options) {
+  const { response, body } = await requestJson(fetchImpl, url, options)
+  if (!response.ok) throw httpError(response.status, body)
+  return unwrap(body)
 }
 
 /** 流式读响应体，超过 maxBytes 立即取消；不再先整份读进内存。 */

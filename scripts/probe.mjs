@@ -13,7 +13,7 @@ import path from "node:path"
 
 import { MuseWorkAuthPlugin } from "../index.mjs"
 import { BASE, LOGIN_LABELS, PATHS } from "../src/constants.mjs"
-import { SSELines } from "../src/files.mjs"
+import { SSELines } from "../src/sse.mjs"
 
 // 插件工厂会调 loadDevice()：给探针一个一次性配置目录，跑完删掉。
 if (!process.env.MAGPIE_CONFIG_DIR?.trim()) {

@@ -25,30 +25,28 @@ function toolCallFrames(translator) {
   return frames
 }
 
-test("tool_call 直接输出标准 tool_calls", () => {
+test("工具调用只在 reasoning 中展示，不输出 tool_calls", () => {
   const translator = new MuseTranslator("m")
   const joined = toolCallFrames(translator).join("")
-  assert.match(joined, /"tool_calls":\[\{"index":0,"id":"call-1","type":"function"/)
-  assert.match(joined, /"name":"web_search"/)
-  assert.match(joined, /"arguments":"\{\\"type\\":\\"info\\",\\"time\\":\\"day\\"\}"/)
-  assert.doesNotMatch(joined, /reasoning_content/)
+  assert.doesNotMatch(joined, /"tool_calls"/)
+  assert.match(joined, /🔧 web_search/)
+  assert.match(joined, /\{\\"type\\":\\"info\\",\\"time\\":\\"day\\"\}/)
+  assert.match(joined, /"finish_reason":"stop"/)
 })
 
-test("collect 模式直接累积工具调用，已执行工具不伪装成待客户端执行", () => {
+test("collect 模式把工具调用写进 reasoning，不返回待客户端执行的 tool_calls", () => {
   const translator = new MuseTranslator("m", { collect: true })
   toolCallFrames(translator)
 
   const folded = translator.toCompletion()
-  const calls = folded.choices[0].message.tool_calls
-  assert.equal(calls.length, 1)
-  assert.equal(calls[0].id, "call-1")
-  assert.equal(calls[0].function.name, "web_search")
-  assert.equal(calls[0].function.arguments, '{"type":"info","time":"day"}')
+  assert.equal(folded.choices[0].message.tool_calls, undefined)
+  assert.match(folded.choices[0].message.reasoning_content, /🔧 web_search/)
+  assert.match(folded.choices[0].message.reasoning_content, /\{"type":"info","time":"day"\}/)
   assert.equal(folded.choices[0].finish_reason, "stop")
-  assert.equal(folded.choices[0].message.content, null)
+  assert.equal(folded.choices[0].message.content, "")
 })
 
-test("同一 group 的多个工具调用使用不同 id，并各自保留参数", () => {
+test("同一 group 的多个工具调用都写进 reasoning", () => {
   const translator = new MuseTranslator("m", { collect: true })
   translator.push(sse("component.start", {
     component_type: "tool_call", id: "tc1", payload: { tool_name: "web_search", tool_call_group_id: "call-1" },
@@ -64,30 +62,11 @@ test("同一 group 的多个工具调用使用不同 id，并各自保留参数"
   }, 4))
   translator.push(sse("session.idle", {}, 5))
 
-  const calls = translator.toCompletion().choices[0].message.tool_calls
-  assert.equal(calls.length, 2)
-  assert.deepEqual(calls.map((call) => call.id), ["call-1", "call-1#1"])
-  assert.deepEqual(calls.map((call) => call.function.arguments), ['{"query":"x"}', '{"path":"a.txt"}'])
-})
-
-test("同一 group 结束后再复用也不会产生重复 tool id", () => {
-  const translator = new MuseTranslator("m", { collect: true })
-  for (const [id, index] of [["tc1", 1], ["tc2", 4]]) {
-    translator.push(sse("component.start", {
-      component_type: "tool_call", id, payload: { tool_name: "web_search", tool_call_group_id: "g1" },
-    }, index))
-    translator.push(sse("component.content", {
-      component_type: "tool_call", id, payload: { content: "{}" },
-    }, index + 1))
-    translator.push(sse("component.end", {
-      component_type: "tool_call", id, payload: { tool_call_group_id: "g1" },
-    }, index + 2))
-  }
-  translator.push(sse("session.idle", {}, 9))
-  assert.deepEqual(
-    translator.toCompletion().choices[0].message.tool_calls.map((call) => call.id),
-    ["g1", "g1#1"],
-  )
+  const reasoning = translator.toCompletion().choices[0].message.reasoning_content
+  assert.match(reasoning, /🔧 web_search/)
+  assert.match(reasoning, /🔧 read_file/)
+  assert.match(reasoning, /\{"query":"x"\}/)
+  assert.match(reasoning, /\{"path":"a.txt"\}/)
 })
 
 test("新 reply 的 component.end 不会因上一条 reply 已有增量而被丢弃", () => {
@@ -102,7 +81,7 @@ test("新 reply 的 component.end 不会因上一条 reply 已有增量而被丢
   assert.equal(translator.toCompletion().choices[0].message.content, "第一第二")
 })
 
-test("对象形式的工具参数序列化后透传，不丢内容", () => {
+test("对象形式的工具参数序列化后写进 reasoning，不丢内容", () => {
   const translator = new MuseTranslator("m", { collect: true })
   translator.push(sse("component.start", {
     component_type: "tool_call", id: "tc1", payload: { tool_name: "web_search", tool_call_group_id: "call-1" },
@@ -111,10 +90,22 @@ test("对象形式的工具参数序列化后透传，不丢内容", () => {
     component_type: "tool_call", id: "tc1", payload: { content: { type: "info", time: "day" } },
   }, 2))
   translator.push(sse("session.idle", {}, 3))
-  assert.equal(
-    translator.toCompletion().choices[0].message.tool_calls[0].function.arguments,
-    '{"type":"info","time":"day"}',
+  assert.match(
+    translator.toCompletion().choices[0].message.reasoning_content,
+    /\{"type":"info","time":"day"\}/,
   )
+})
+
+test("上游 tool_calls finish_reason 归一为 stop", () => {
+  const translator = new MuseTranslator("m")
+  const frames = []
+  frames.push(...translator.push(sse("component.end", {
+    component_type: "reply", id: "r1", payload: { content: "完成", finish_reason: "tool_calls" },
+  }, 1)))
+  frames.push(...translator.push(sse("session.idle", { session_id: "s1" }, 2)))
+  const joined = frames.join("")
+  assert.match(joined, /"finish_reason":"stop"/)
+  assert.doesNotMatch(joined, /"finish_reason":"tool_calls"/)
 })
 
 test("reply 流：role → content → finish → [DONE]", () => {

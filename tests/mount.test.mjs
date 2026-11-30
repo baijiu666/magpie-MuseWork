@@ -546,6 +546,30 @@ test("实时目录完全没有可用模型时返回 plan_required", async () => 
   assert.equal(agentCalls, 0)
 })
 
+test("目录不可用时 Free 套餐请求静态付费模型返回 plan_required", async () => {
+  let agentCalls = 0
+  const impl = async (input) => {
+    const url = String(input?.url || input)
+    if (url.includes("/api/v1/sessions/models")) {
+      return jsonResponse({ code: "INTERNAL_ERROR", message: "down" }, 500)
+    }
+    if (url.endsWith("/api/v1/subscription")) {
+      return jsonResponse({ data: { tier_label: "Free", plan_tier: "free", quota: {} } })
+    }
+    if (url.includes("/api/v1/agents")) agentCalls += 1
+    return jsonResponse({ code: "NOT_FOUND" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const loader = await plugin.auth.loader(async () => authObject())
+  const response = await loader.fetch("https://museai.im/api/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-6-astra", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(response.status, 403)
+  assert.equal((await response.json()).error.code, "plan_required")
+  assert.equal(agentCalls, 0)
+})
+
 test("模型目录连续失败也不会把静态兜底误标为 live", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
   clearAgentCache()
@@ -1650,7 +1674,7 @@ test("客户端取消响应流会 abort 上游 fetch（避免中断后继续扣�
   assert.equal(aborted, true, "上游 fetch 的 signal 应该被 abort")
 })
 
-test("工具调用直接透传成 tool_calls", async () => {
+test("工具调用写进 reasoning，不伪装成客户端 tool_calls", async () => {
   const toolFrames = [
     sse("component.start", { component_type: "tool_call", id: "tc1", payload: { tool_name: "web_search", tool_call_group_id: "call-1" } }, 1),
     sse("component.content", { component_type: "tool_call", id: "tc1", payload: { content: '{"type":"info"}' } }, 2),
@@ -1683,8 +1707,9 @@ test("工具调用直接透传成 tool_calls", async () => {
     body: JSON.stringify({ model: "deepseek-v4-1-flash", stream: true, messages: [{ role: "user", content: "hi" }] }),
   })
   const text = await response.text()
-  assert.match(text, /"tool_calls":\[\{"index":0,"id":"call-1","type":"function"/)
-  assert.match(text, /"name":"web_search"/)
+  assert.doesNotMatch(text, /"tool_calls":/)
+  assert.match(text, /🔧 web_search/)
+  assert.match(text, /\{\\"type\\":\\"info\\"\}/)
   assert.match(text, /"content":"结论"/)
 })
 

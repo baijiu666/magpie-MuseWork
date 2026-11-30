@@ -50,9 +50,9 @@ export function localUserDirName(uid) {
 function randomId(length = 12) {
   const bytes = randomBytes(length * 2)
   let out = ""
-  for (let i = 0; i < bytes.length && out.length < length; i += 1) {
+  for (let byteIndex = 0; byteIndex < bytes.length && out.length < length; byteIndex += 1) {
     // 取模偏差可以忽略：只用于设备标记，不用于安全随机。
-    out += ALPHABET[bytes[i] % ALPHABET.length]
+    out += ALPHABET[bytes[byteIndex] % ALPHABET.length]
   }
   return out
 }

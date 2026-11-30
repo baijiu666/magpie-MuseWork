@@ -1,19 +1,21 @@
 {
-  "name": "magpie-musework",
+  "name": "@baijiu666/magpie-musework",
   "version": "0.1.0",
   "description": "magpie-MuseWork：把 MuseWork（Muse AI 的 AI 工作伙伴）接进 magpie。",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/baijiu666/magpie-MuseWork.git"
+  },
   "files": [
     "index.mjs",
     "src",
     "docs",
     "README.md",
     "LICENSE",
-    "registry-entry.json",
-    "tests",
-    "scripts"
+    "registry-entry.json"
   ],
   "keywords": [
     "magpie",

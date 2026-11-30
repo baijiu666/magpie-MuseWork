@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { SSELines } from "../src/files.mjs"
+import { SSELines } from "../src/sse.mjs"
 
 test("SSELines 处理 CRLF、分片、多行 data 与无末尾空行", () => {
   const parser = new SSELines()

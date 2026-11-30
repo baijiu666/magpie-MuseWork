@@ -13,17 +13,19 @@
 //   event: error             {code:"BAD_REQUEST", message:"…"}
 //
 // 正文在 reply 的 content_delta；思考在 reasoning 的 delta。
-// 工具调用（tool_call）直接转成标准 OpenAI tool_calls：tool_name → function.name，
-// 流式 payload.content → function.arguments。注意：工具是**服务端执行**的，
-// payload.response 才是结果，OpenAI tool_calls 不带 result。
+// 工具调用（tool_call）只在 reasoning 里展示：工具由服务端执行，payload.response
+// 才是结果，客户端不能执行。所以 assistant 消息不带 tool_calls，finish_reason 保持 stop。
 
 import { businessError, upstreamError } from "./errors.mjs"
+import { SSELines } from "./sse.mjs"
 
-const KNOWN_FINISH = new Set(["stop", "length", "tool_calls", "content_filter", "function_call"])
+const KNOWN_FINISH = new Set(["stop", "length", "content_filter"])
 
 function finishReasonOf(value) {
   const text = String(value ?? "").trim().toLowerCase()
   if (!text) return ""
+  // 工具在服务端执行：tool_calls / function_call 对客户端等于本轮已完成。
+  if (text === "tool_calls" || text === "function_call") return "stop"
   return KNOWN_FINISH.has(text) ? text : text === "max_tokens" ? "length" : "stop"
 }
 
@@ -48,9 +50,7 @@ export class MuseTranslator {
     this.model = String(model || "")
     this.created = Math.floor(Date.now() / 1000)
     this.id = `chatcmpl-musework-${this.created}-${Math.random().toString(36).slice(2, 8)}`
-    this.buffer = ""
-    this.eventName = ""
-    this.dataLines = []
+    this.lines = new SSELines()
     this.started = false
     this.finished = false
     this.ended = false
@@ -58,13 +58,12 @@ export class MuseTranslator {
     // 每条 reply 组件是否收到过增量（component.end 兜底按组件判断，不能看整轮）。
     this.replyIds = new Set()
     this.activeReplyId = ""
-    // 上游工具调用（web_search / 画图 / 文件…）直接透传成标准 OpenAI tool_calls。
+    // 上游工具由服务端执行：这里只把名称与参数写进 reasoning，不生成 OpenAI tool_calls。
     this.toolCalls = new Map()
-    this.usedToolIds = new Set()
     this.toolCallCount = 0
     // 非流式：不序列化 SSE 帧，直接把增量累积成 chat.completion。
     this.collect = collect === true
-    this.acc = { content: "", reasoning: "", toolCalls: new Map() }
+    this.acc = { content: "", reasoning: "" }
   }
 
   frame(value) {
@@ -75,14 +74,6 @@ export class MuseTranslator {
     if (this.collect) {
       if (typeof delta.content === "string") this.acc.content += delta.content
       if (typeof delta.reasoning_content === "string") this.acc.reasoning += delta.reasoning_content
-      for (const call of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
-        const index = Number.isInteger(call?.index) ? call.index : this.acc.toolCalls.size
-        const item = this.acc.toolCalls.get(index) || { id: "", type: "function", function: { name: "", arguments: "" } }
-        if (typeof call?.id === "string" && call.id) item.id = call.id
-        if (typeof call?.function?.name === "string" && call.function.name) item.function.name = call.function.name
-        if (typeof call?.function?.arguments === "string") item.function.arguments += call.function.arguments
-        this.acc.toolCalls.set(index, item)
-      }
       return ""
     }
     return this.frame({
@@ -106,61 +97,50 @@ export class MuseTranslator {
     const name = textOf(payload.tool_name) || "tool"
     const keys = toolKeysOf(data)
     const key = keys[0] || `${name}#${this.toolCallCount}`
-    const index = this.toolCallCount
     this.toolCallCount += 1
-    const group = textOf(payload.tool_call_group_id)
-    const baseId = group || String(data?.id || "") || key
-    // 同一 group 可能包含多个工具调用；已发出过的 id 即使调用已结束也不能复用。
-    const id = this.usedToolIds.has(baseId) ? `${baseId}#${index}` : baseId
-    this.usedToolIds.add(id)
     const aliases = keys.length ? keys : [key]
-    const entry = { index, id, name, args: "", keys: aliases }
+    const entry = { name, keys: aliases }
     for (const alias of aliases) this.toolCalls.set(alias, entry)
     this.start(out)
-    out.push(this.delta({ tool_calls: [{ index, id, type: "function", function: { name, arguments: "" } }] }))
+    out.push(this.delta({ reasoning_content: `\n🔧 ${name} ` }))
   }
 
   toolEntryOf(data) {
-    const keys = toolKeysOf(data)
-    for (const key of keys) {
+    for (const key of toolKeysOf(data)) {
       const entry = this.toolCalls.get(key)
-      if (entry) return { entry, keys }
+      if (entry) return entry
     }
     return null
   }
 
-  /** 工具参数是流式 JSON 片段（payload.content）；对象参数直接序列化后透传。 */
+  /** 工具参数是流式 JSON 片段（payload.content）；对象参数直接序列化后展示。 */
   toolContent(data, out) {
-    const found = this.toolEntryOf(data)
+    const entry = this.toolEntryOf(data)
     const text = toolTextOf(data?.payload?.content)
-    if (!found || !text) return
-    found.entry.args += text
-    out.push(this.delta({ tool_calls: [{ index: found.entry.index, function: { arguments: text } }] }))
+    if (!entry || !text) return
+    out.push(this.delta({ reasoning_content: text }))
   }
 
-  /** 工具执行结束；payload.response 是服务端已经拿到的结果，OpenAI tool_calls 不带 result。 */
-  toolEnd(data) {
-    const found = this.toolEntryOf(data)
-    if (!found) return
-    for (const key of found.entry.keys) {
-      if (this.toolCalls.get(key) === found.entry) this.toolCalls.delete(key)
+  /** 工具执行结束；payload.response 是服务端已经拿到的结果。 */
+  toolEnd(data, out) {
+    const entry = this.toolEntryOf(data)
+    if (!entry) return
+    for (const key of entry.keys) {
+      if (this.toolCalls.get(key) === entry) this.toolCalls.delete(key)
     }
+    const response = textOf(data?.payload?.response)
+    const preview = response ? response.replace(/\s+/gu, " ").slice(0, 160) : ""
+    out.push(this.delta({ reasoning_content: `\n${preview ? `→ ${preview}…` : "→ 完成"}\n` }))
   }
 
   /** 喂一段字节解码后的文本，返回已经转好的 OpenAI 帧。 */
   push(text) {
     const out = []
     if (this.finished) return out
-    this.buffer += String(text ?? "")
-    let start = 0
-    let index
-    while ((index = this.buffer.indexOf("\n", start)) >= 0) {
-      const line = this.buffer.slice(start, index).replace(/\r$/u, "")
-      start = index + 1
-      this.line(line, out)
+    for (const event of this.lines.push(text)) {
+      this.dispatch(event, out)
       if (this.finished) break
     }
-    if (start > 0) this.buffer = this.buffer.slice(start)
     return out
   }
 
@@ -168,11 +148,10 @@ export class MuseTranslator {
   finish() {
     const out = []
     if (this.finished) return out
-    if (this.buffer.trim()) {
-      this.line(this.buffer.replace(/\r$/u, ""), out)
-      this.buffer = ""
+    for (const event of this.lines.finish()) {
+      this.dispatch(event, out)
+      if (this.finished) break
     }
-    this.dispatch(out)
     if (!this.ended) {
       this.finished = true
       throw upstreamError("MuseWork 响应流在 session.idle 前中断", 502)
@@ -181,22 +160,7 @@ export class MuseTranslator {
     return out
   }
 
-  line(line, out) {
-    if (this.finished) return
-    if (!line) { this.dispatch(out); return }
-    if (line.startsWith(":")) return
-    if (line.startsWith("id:")) return
-    if (line.startsWith("event:")) { this.eventName = line.slice(6).trim(); return }
-    if (line.startsWith("data:")) {
-      this.dataLines.push(line.slice(5).trimStart())
-    }
-  }
-
-  dispatch(out) {
-    const event = this.eventName
-    const payloadText = this.dataLines.join("\n")
-    this.eventName = ""
-    this.dataLines = []
+  dispatch({ event, data: payloadText }, out) {
     if (!event && !payloadText) return
 
     let data = null
@@ -261,7 +225,7 @@ export class MuseTranslator {
           out.push(this.delta({ content: full }))
         }
       } else if (data?.component_type === "tool_call") {
-        this.toolEnd(data)
+        this.toolEnd(data, out)
       }
       return
     }
@@ -289,14 +253,8 @@ export class MuseTranslator {
 
   /** 非流式：把 collect 的增量组装成 chat.completion。 */
   toCompletion(model = this.model) {
-    const hasTools = this.acc.toolCalls.size > 0
-    const message = { role: "assistant", content: this.acc.content || (hasTools ? null : "") }
+    const message = { role: "assistant", content: this.acc.content }
     if (this.acc.reasoning) message.reasoning_content = this.acc.reasoning
-    if (hasTools) {
-      message.tool_calls = [...this.acc.toolCalls.entries()]
-        .sort(([a], [b]) => a - b)
-        .map(([, value]) => value)
-    }
     const finish = this.finishReason || "stop"
     return {
       id: this.id,

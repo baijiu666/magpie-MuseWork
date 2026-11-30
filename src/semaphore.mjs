@@ -10,8 +10,8 @@
 import { abortError } from "./async.mjs"
 
 function normalizeLimit(value) {
-  const n = Number(value)
-  return Number.isInteger(n) && n > 0 ? Math.min(n, 1000) : 1
+  const parsedLimit = Number(value)
+  return Number.isInteger(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 1000) : 1
 }
 
 export function createLimiter(initial = 1) {

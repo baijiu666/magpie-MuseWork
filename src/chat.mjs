@@ -10,7 +10,7 @@
 import { sleep } from "./async.mjs"
 import { BASE, PATHS, REASONING_EFFORTS } from "./constants.mjs"
 import { chatErrorStatus, errorCode, httpError, isAuthFailure, upstreamError } from "./errors.mjs"
-import { authHeaders, jsonHeaders, readLimitedText, requestJson, unwrap } from "./http.mjs"
+import { authHeaders, jsonHeaders, readLimitedText, requestJson, requestJsonOrThrow } from "./http.mjs"
 import { MuseTranslator } from "./translate.mjs"
 
 const LABELS = Object.freeze({
@@ -183,8 +183,10 @@ let cachedTimezone = null
 export function timezoneOf() {
   if (cachedTimezone !== null) return cachedTimezone
   try {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
-    cachedTimezone = typeof tz === "string" && tz && tz.length <= 64 && !/[\r\n]/u.test(tz) ? tz : ""
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+    cachedTimezone = typeof timeZone === "string" && timeZone && timeZone.length <= 64 && !/[\r\n]/u.test(timeZone)
+      ? timeZone
+      : ""
   } catch {
     cachedTimezone = ""
   }
@@ -193,7 +195,7 @@ export function timezoneOf() {
 
 /** POST /api/v1/sessions */
 export async function createSession(fetchImpl, { token, device, agentId, channelId, modelKey, reasoningEffort, signal } = {}) {
-  const { response, body } = await requestJson(fetchImpl, `${BASE}${PATHS.sessions}`, {
+  const data = await requestJsonOrThrow(fetchImpl, `${BASE}${PATHS.sessions}`, {
     method: "POST",
     headers: jsonHeaders(token, device),
     body: JSON.stringify({
@@ -206,8 +208,6 @@ export async function createSession(fetchImpl, { token, device, agentId, channel
     timeoutMs: 30_000,
     maxBytes: 1024 * 1024,
   })
-  if (!response.ok) throw httpError(response.status, body)
-  const data = unwrap(body)
   const sessionId = typeof data?.session_id === "string" ? data.session_id.trim() : ""
   if (!sessionId) throw upstreamError("MuseWork 建会话没有返回 session_id（响应形状变了）", 502, { internal: true })
   return {
