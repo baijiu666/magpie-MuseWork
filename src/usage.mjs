@@ -15,22 +15,22 @@
 
 import { remember } from "./cache.mjs"
 import { BASE, PATHS } from "./constants.mjs"
-import { httpError, upstreamError } from "./errors.mjs"
-import { authHeaders, jsonHeaders, requestJson, unwrap } from "./http.mjs"
+import { upstreamError } from "./errors.mjs"
+import { authHeaders, jsonHeaders, requestJsonOrThrow } from "./http.mjs"
 import { fetchBalance, fetchSubscription } from "./catalog.mjs"
 
 const USAGE_TTL = 60_000
-const cache = new Map()
+const usageCache = new Map()
 const pending = new Map()
 const generations = new Map()
-function number(value) {
-  const n = Number(value)
-  return Number.isFinite(n) && n >= 0 ? n : 0
+function nonNegativeNumber(value) {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
 }
 
-function format(value) {
-  const n = Math.round(number(value) * 100) / 100
-  return n.toLocaleString("en-US", { maximumFractionDigits: 2 })
+function formatCreditAmount(value) {
+  const rounded = Math.round(nonNegativeNumber(value) * 100) / 100
+  return rounded.toLocaleString("en-US", { maximumFractionDigits: 2 })
 }
 
 /** 下一个北京时间 00:00（ISO 字符串；magpie 只认 ISO / 数字）。 */
@@ -47,9 +47,9 @@ function nextBeijingMidnight(now = Date.now()) {
 
 export async function computeUsage({ fetchImpl, token, device, signal, accountId = "", onSubscription } = {}) {
   const key = String(accountId || token || "").slice(-64)
-  const hit = cache.get(key)
+  const hit = usageCache.get(key)
   if (hit && Date.now() - hit.at < USAGE_TTL) {
-    remember(cache, key, hit)
+    remember(usageCache, key, hit)
     // 命中缓存也要把套餐并发上限交给调用方，否则新插件实例 60s 内闸门还是默认 1。
     if (hit.subscription && typeof onSubscription === "function") onSubscription(hit.subscription)
     return hit.value
@@ -72,8 +72,8 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
       fetchSubscription(fetchImpl, { token, device, signal }).catch(() => null),
     ])
 
-    const total = balance.reduce((sum, item) => sum + number(item.total_credits), 0)
-    const remaining = balance.reduce((sum, item) => sum + number(item.remaining_credits), 0)
+    const total = balance.reduce((sum, item) => sum + nonNegativeNumber(item.total_credits), 0)
+    const remaining = balance.reduce((sum, item) => sum + nonNegativeNumber(item.remaining_credits), 0)
     const used = Math.max(0, total - remaining)
     const hasDaily = balance.some((item) => String(item.credit_type) === "daily")
 
@@ -86,7 +86,7 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
         amount: used,
         limit: total,
         unit: "积分",
-        display: `${format(remaining)} / ${format(total)} 积分`,
+        display: `${formatCreditAmount(remaining)} / ${formatCreditAmount(total)} 积分`,
         ...(hasDaily ? { resetsAt: nextBeijingMidnight() } : {}),
       })
     } else {
@@ -96,7 +96,7 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
         used: 0,
         aside: true,
         unit: "积分",
-        display: `${format(remaining)} 积分`,
+        display: `${formatCreditAmount(remaining)} 积分`,
       })
     }
 
@@ -115,24 +115,24 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
     // 签到/主动清理之后完成的旧请求，不能把过期余额或旧套餐重新写回。
     if ((generations.get(key) || 0) === generation && pending.get(key) === record) {
       if (subscription && typeof onSubscription === "function") onSubscription(subscription)
-      remember(cache, key, { at: Date.now(), value, subscription })
+      remember(usageCache, key, { at: Date.now(), value, subscription })
     }
     return value
   } finally {
     if (pending.get(key) === record) pending.delete(key)
-    if (!pending.has(key) && !cache.has(key)) generations.delete(key)
+    if (!pending.has(key) && !usageCache.has(key)) generations.delete(key)
   }
 }
 
 export function clearUsageCache(accountKey = "") {
   const key = String(accountKey).slice(-64)
   if (key) {
-    cache.delete(key)
+    usageCache.delete(key)
     if (pending.has(key)) generations.set(key, (generations.get(key) || 0) + 1)
     else generations.delete(key)
     return
   }
-  cache.clear()
+  usageCache.clear()
   for (const pendingKey of pending.keys()) {
     generations.set(pendingKey, (generations.get(pendingKey) || 0) + 1)
   }
@@ -143,24 +143,22 @@ function rewardOf(data) {
   return {
     claimedToday: data.claimed_today === true,
     claimable: data.claimable !== false,
-    continuousDays: number(data.continuous_days),
-    monthlyClaimed: number(data.monthly_claimed),
+    continuousDays: nonNegativeNumber(data.continuous_days),
+    monthlyClaimed: nonNegativeNumber(data.monthly_claimed),
     alreadyClaimed: data.already_claimed === true,
-    grantedCredits: number(data.granted_credits),
+    grantedCredits: nonNegativeNumber(data.granted_credits),
   }
 }
 
 /** 每日奖励状态：GET /api/v1/daily-rewards/status */
 export async function fetchDailyRewardStatus(fetchImpl, { token, device, signal } = {}) {
-  const { response, body } = await requestJson(fetchImpl, `${BASE}${PATHS.dailyStatus}`, {
+  const data = await requestJsonOrThrow(fetchImpl, `${BASE}${PATHS.dailyStatus}`, {
     method: "GET",
     headers: authHeaders(token, device),
     signal,
     timeoutMs: 20_000,
     maxBytes: 1024 * 1024,
   })
-  if (!response.ok) throw httpError(response.status, body)
-  const data = unwrap(body)
   if (!data || typeof data !== "object") {
     throw upstreamError("MuseWork 每日奖励响应为空", 502, { internal: true })
   }
@@ -169,7 +167,7 @@ export async function fetchDailyRewardStatus(fetchImpl, { token, device, signal 
 
 /** 领取每日奖励：POST /api/v1/daily-rewards/claim */
 export async function claimDailyReward(fetchImpl, { token, device, signal } = {}) {
-  const { response, body } = await requestJson(fetchImpl, `${BASE}${PATHS.dailyClaim}`, {
+  const data = await requestJsonOrThrow(fetchImpl, `${BASE}${PATHS.dailyClaim}`, {
     method: "POST",
     headers: jsonHeaders(token, device),
     body: "{}",
@@ -177,8 +175,6 @@ export async function claimDailyReward(fetchImpl, { token, device, signal } = {}
     timeoutMs: 30_000,
     maxBytes: 1024 * 1024,
   })
-  if (!response.ok) throw httpError(response.status, body)
-  const data = unwrap(body)
   if (!data || typeof data !== "object") {
     throw upstreamError("MuseWork 每日奖励领取响应为空", 502, { internal: true })
   }

@@ -205,7 +205,7 @@ event:error               {"code":"BAD_REQUEST","message":"…"}   ← 出错时
 - `reply` 的 `payload.content_delta` → OpenAI `delta.content`
 - `reasoning` 的 `payload.delta` → `delta.reasoning_content`
 - `component.end(reply)` 的 `payload.content` 只在没有增量时兜底
-- `tool_call`：转成标准 OpenAI `tool_calls`（`tool_name` → `function.name`，流式 `payload.content` → `function.arguments`）；结果在 `payload.response`，OpenAI tool_calls 不带 result
+- `tool_call`：工具由服务端执行，不转成 OpenAI `tool_calls`；`tool_name`、`payload.content` 与 `payload.response` 摘要写进 `reasoning_content`，`finish_reason` 保持 `stop`
 - `model_request` / `summary`：不往外发
 - `session.idle` → finish chunk + `data: [DONE]`；此前 EOF 视为断流并报错
 - `error` → 错误帧 `{"error":{message,type,code,status}}`（HTTP 200 已定）

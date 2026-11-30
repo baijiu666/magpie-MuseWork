@@ -17,7 +17,7 @@ import { BASE, LOGIN_LABELS, PATHS } from "../src/constants.mjs"
 import { buildContent, createSession, deleteSession, requestChat, timezoneOf } from "../src/chat.mjs"
 import { resolveAgentChannel } from "../src/catalog.mjs"
 import { loadDevice } from "../src/device.mjs"
-import { SSELines } from "../src/files.mjs"
+import { SSELines } from "../src/sse.mjs"
 import { authHeaders } from "../src/http.mjs"
 
 // 指纹脚本只做取证：设备身份写临时目录，跑完删掉。

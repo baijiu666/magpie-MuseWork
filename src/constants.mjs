@@ -50,6 +50,7 @@ export const DEFAULT_MAX_CONCURRENCY = 1
 
 // 未登录时的静态模型表：magpie 在未登录时也要有内容，否则显示 "0 models"。
 // 名称与 /api/v1/sessions/models 的返回保持一致（2026-11-15 实测）。
+// Free 套餐只对 luna 与 deepseek 返回 available:true（2026-11-15 实测）。
 export const FALLBACK_MODELS = Object.freeze([
   {
     id: "gpt-6.1-terra",
@@ -58,6 +59,7 @@ export const FALLBACK_MODELS = Object.freeze([
     rate: 0.5,
     vision: true,
     efforts: ["low", "medium", "high", "extra_high", "max"],
+    availableOnFreePlan: false,
   },
   {
     id: "gpt-6.1-sol",
@@ -66,6 +68,7 @@ export const FALLBACK_MODELS = Object.freeze([
     rate: 1,
     vision: true,
     efforts: ["low", "medium", "high", "extra_high", "max"],
+    availableOnFreePlan: false,
   },
   {
     id: "gpt-6-astra",
@@ -74,6 +77,7 @@ export const FALLBACK_MODELS = Object.freeze([
     rate: 5,
     vision: true,
     efforts: ["low", "medium", "high", "extra_high", "max"],
+    availableOnFreePlan: false,
   },
   {
     id: "gpt-6-luna",
@@ -82,6 +86,7 @@ export const FALLBACK_MODELS = Object.freeze([
     rate: 0.3,
     vision: true,
     efforts: ["low", "medium", "high", "extra_high", "max"],
+    availableOnFreePlan: true,
   },
   {
     id: "deepseek-v4-1-flash",
@@ -90,6 +95,7 @@ export const FALLBACK_MODELS = Object.freeze([
     rate: 0.3,
     vision: true,
     efforts: ["low", "medium", "high"],
+    availableOnFreePlan: true,
   },
 ])
 

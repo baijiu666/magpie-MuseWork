@@ -72,34 +72,34 @@ function registryAppPath(exe) {
 function winBrowserPaths(env) {
   const local = env.LOCALAPPDATA || ""
   const roaming = env.APPDATA || ""
-  const pf = env.PROGRAMFILES || "C:\\Program Files"
-  const pf86 = env["PROGRAMFILES(X86)"] || env["ProgramFiles(x86)"] || "C:\\Program Files (x86)"
+  const programFiles = env.PROGRAMFILES || "C:\\Program Files"
+  const programFilesX86 = env["PROGRAMFILES(X86)"] || env["ProgramFiles(x86)"] || "C:\\Program Files (x86)"
   const under = (root, parts) => (root ? join(root, ...parts) : "")
   return [
-    under(pf, ["Google", "Chrome", "Application", "chrome.exe"]),
-    under(pf86, ["Google", "Chrome", "Application", "chrome.exe"]),
+    under(programFiles, ["Google", "Chrome", "Application", "chrome.exe"]),
+    under(programFilesX86, ["Google", "Chrome", "Application", "chrome.exe"]),
     under(local, ["Google", "Chrome", "Application", "chrome.exe"]),
     under(local, ["Chromium", "Application", "chrome.exe"]),
-    under(pf, ["Chromium", "Application", "chrome.exe"]),
-    under(pf86, ["Chromium", "Application", "chrome.exe"]),
-    under(pf, ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"]),
+    under(programFiles, ["Chromium", "Application", "chrome.exe"]),
+    under(programFilesX86, ["Chromium", "Application", "chrome.exe"]),
+    under(programFiles, ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"]),
     under(local, ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"]),
     under(local, ["Vivaldi", "Application", "vivaldi.exe"]),
     under(local, ["Programs", "Opera", "opera.exe"]),
     under(local, ["360ChromeX", "Chrome", "Application", "360ChromeX.exe"]),
     under(local, ["360Chrome", "Chrome", "Application", "360chrome.exe"]),
-    under(pf, ["360Chrome", "Chrome", "Application", "360chrome.exe"]),
+    under(programFiles, ["360Chrome", "Chrome", "Application", "360chrome.exe"]),
     under(roaming, ["secoresdk", "360se6", "Application", "360se.exe"]),
     under(local, ["360se", "Application", "360se.exe"]),
     under(local, ["Tencent", "QQBrowser", "Application", "QQBrowser.exe"]),
-    under(pf, ["Tencent", "QQBrowser", "QQBrowser.exe"]),
+    under(programFiles, ["Tencent", "QQBrowser", "QQBrowser.exe"]),
     under(local, ["SogouExplorer", "SogouExplorer.exe"]),
     under(local, ["2345Explorer", "2345Explorer.exe"]),
     under(local, ["liebao", "liebao.exe"]),
     under(local, ["UCBrowser", "Application", "UCBrowser.exe"]),
     under(local, ["Quark", "Quark.exe"]),
-    under(pf86, ["Microsoft", "Edge", "Application", "msedge.exe"]),
-    under(pf, ["Microsoft", "Edge", "Application", "msedge.exe"]),
+    under(programFilesX86, ["Microsoft", "Edge", "Application", "msedge.exe"]),
+    under(programFiles, ["Microsoft", "Edge", "Application", "msedge.exe"]),
   ].filter(Boolean)
 }
 

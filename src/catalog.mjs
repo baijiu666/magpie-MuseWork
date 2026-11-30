@@ -12,8 +12,8 @@
 import { raceAbort } from "./async.mjs"
 import { remember } from "./cache.mjs"
 import { API_BASE, BASE, FALLBACK_MODELS, PATHS, PROVIDER, SDK } from "./constants.mjs"
-import { httpError, upstreamError } from "./errors.mjs"
-import { authHeaders, requestJson, unwrap } from "./http.mjs"
+import { upstreamError } from "./errors.mjs"
+import { authHeaders, requestJsonOrThrow } from "./http.mjs"
 
 function effortsOf(raw) {
   const list = Array.isArray(raw?.reasoning_efforts) ? raw.reasoning_efforts : []
@@ -46,6 +46,12 @@ export function staticModels() {
     })
     return [model.id, entry]
   }))
+}
+
+/** 静态表里的付费模型：Free 套餐不能用。目录不可用时用它挡住静默降级。 */
+export function staticModelNeedsPaidPlan(modelKey) {
+  const model = FALLBACK_MODELS.find((item) => item.id === modelKey)
+  return Boolean(model) && model.availableOnFreePlan !== true
 }
 
 /** provider.models 返回的单条模型。 */
@@ -108,15 +114,13 @@ export async function fetchCatalog(fetchImpl, { token, device, locale, signal } 
   const url = new URL(PATHS.models, BASE)
   const lang = localeOf(locale)
   if (lang) url.searchParams.set("locale", lang)
-  const { response, body } = await requestJson(fetchImpl, url.toString(), {
+  const data = await requestJsonOrThrow(fetchImpl, url.toString(), {
     method: "GET",
     headers: authHeaders(token, device),
     signal,
     timeoutMs: 20_000,
     maxBytes: 2 * 1024 * 1024,
   })
-  if (!response.ok) throw httpError(response.status, body)
-  const data = unwrap(body)
   // available:false 的模型会被服务端**静默降级**到默认模型（2026-11-15 实测：
   // Free 账号选 gpt-6-astra / gpt-6.1-terra / gpt-6.1-sol，会话的 model-selection
   // 与 model_timing 全是 deepseek-v4-1-flash-261017，billing 也按 deepseek 记）。
@@ -165,14 +169,12 @@ export async function resolveAgentChannel(fetchImpl, { token, device, signal, ca
   task = (async () => {
     const url = new URL(PATHS.agents, BASE)
     url.searchParams.set("specialty", "all")
-    const { response, body } = await requestJson(fetchImpl, url.toString(), {
+    const data = await requestJsonOrThrow(fetchImpl, url.toString(), {
       method: "GET",
       headers: authHeaders(token, device),
       timeoutMs: 20_000,
       maxBytes: 4 * 1024 * 1024,
     })
-    if (!response.ok) throw httpError(response.status, body)
-    const data = unwrap(body)
     const agents = Array.isArray(data?.agents) ? data.agents : []
     if (!agents.length) {
       throw upstreamError("MuseWork 账号下没有可用的智能体（agent）", 502, { code: "upstream_error" })
@@ -205,20 +207,19 @@ export function clearAgentCache() {
 
 /** 套餐：GET /api/v1/subscription → quota.max_concurrent_tasks / tier_label / daily_credits */
 export async function fetchSubscription(fetchImpl, { token, device, signal } = {}) {
-  const { response, body } = await requestJson(fetchImpl, `${BASE}${PATHS.subscription}`, {
+  const data = await requestJsonOrThrow(fetchImpl, `${BASE}${PATHS.subscription}`, {
     method: "GET",
     headers: authHeaders(token, device),
     signal,
     timeoutMs: 20_000,
     maxBytes: 1024 * 1024,
   })
-  if (!response.ok) throw httpError(response.status, body)
-  const data = unwrap(body)
   if (!data || typeof data !== "object") throw upstreamError("MuseWork 套餐响应为空", 502, { internal: true })
   const concurrency = Number(data?.quota?.max_concurrent_tasks)
   const sessions = Number(data?.quota?.max_concurrent_sessions)
   return {
     plan: typeof data.tier_label === "string" ? data.tier_label : "",
+    planTier: typeof data.plan_tier === "string" ? data.plan_tier.trim().toLowerCase() : "",
     maxConcurrentTasks: Number.isInteger(concurrency) && concurrency > 0 ? concurrency : 0,
     maxConcurrentSessions: Number.isInteger(sessions) && sessions > 0 ? sessions : 0,
   }
@@ -226,15 +227,13 @@ export async function fetchSubscription(fetchImpl, { token, device, signal } = {
 
 /** 余额：GET /api/v1/credits/balance → [{credit_type,total_credits,remaining_credits}] */
 export async function fetchBalance(fetchImpl, { token, device, signal } = {}) {
-  const { response, body } = await requestJson(fetchImpl, `${BASE}${PATHS.balance}`, {
+  const list = await requestJsonOrThrow(fetchImpl, `${BASE}${PATHS.balance}`, {
     method: "GET",
     headers: authHeaders(token, device),
     signal,
     timeoutMs: 20_000,
     maxBytes: 1024 * 1024,
   })
-  if (!response.ok) throw httpError(response.status, body)
-  const list = unwrap(body)
   if (!Array.isArray(list)) throw upstreamError("MuseWork 余额响应不是数组（响应形状变了）", 502, { internal: true })
   return list.filter((item) => item && typeof item === "object")
 }

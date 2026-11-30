@@ -34,9 +34,11 @@ import { chromiumLogin, findBrowser } from "./src/browser.mjs"
 import {
   clearAgentCache,
   fetchCatalog,
+  fetchSubscription,
   modelKeyOf,
   modelsResponse,
   resolveAgentChannel,
+  staticModelNeedsPaidPlan,
   staticModels,
 } from "./src/catalog.mjs"
 import { buildContent, museChat, reasoningEffortOf } from "./src/chat.mjs"
@@ -60,6 +62,8 @@ import {
 
 const CATALOG_TTL = 10 * 60_000
 const CATALOG_FAIL_TTL = 60_000
+const PLAN_TTL = 5 * 60_000
+const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
 const DEFAULT_TTL_MS = 365 * 24 * 3600_000
 // 每个插件实例注册自己的缓存清理器（_internal.clearCaches 在模块作用域调用）。
 const cacheCleaners = new Set()
@@ -91,12 +95,63 @@ function localCredentialSignature(cred) {
   return tokenFingerprint(cred?.refresh || cred?.access)
 }
 
+function bodyTooLargeError() {
+  return Object.assign(new RangeError("请求体超过上限"), { bodyTooLarge: true })
+}
+
+async function readBodyText(stream) {
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let totalBytes = 0
+  let text = ""
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      totalBytes += value.byteLength
+      if (totalBytes > MAX_REQUEST_BODY_BYTES) throw bodyTooLargeError()
+      text += decoder.decode(value, { stream: true })
+    }
+    return text + decoder.decode()
+  } finally {
+    try { await reader.cancel() } catch {}
+  }
+}
+
 async function readJsonBody(input, init) {
-  if (typeof init?.body === "string") return JSON.parse(init.body)
-  if (init?.body instanceof Uint8Array) return JSON.parse(new TextDecoder().decode(init.body))
-  if (init?.body && typeof init.body.getReader === "function") return JSON.parse(await new Response(init.body).text())
-  if (input instanceof Request) return JSON.parse(await input.text())
+  if (typeof init?.body === "string") {
+    if (Buffer.byteLength(init.body, "utf8") > MAX_REQUEST_BODY_BYTES) throw bodyTooLargeError()
+    return JSON.parse(init.body)
+  }
+  if (init?.body instanceof Uint8Array) {
+    if (init.body.byteLength > MAX_REQUEST_BODY_BYTES) throw bodyTooLargeError()
+    return JSON.parse(new TextDecoder().decode(init.body))
+  }
+  if (init?.body && typeof init.body.getReader === "function") {
+    return JSON.parse(await readBodyText(init.body))
+  }
+  if (input instanceof Request) {
+    if (input.body) return JSON.parse(await readBodyText(input.body))
+    return JSON.parse(await input.text())
+  }
   return {}
+}
+
+/** OAuth callback 共用收尾：宿主取消时中止登录，错误转成 failed，结束一律释放登录流程。 */
+function createOauthCallback(start, controller) {
+  return async (_value, { signal } = {}) => {
+    const abortOnSignal = () => controller.abort()
+    if (signal?.aborted) controller.abort()
+    else signal?.addEventListener("abort", abortOnSignal, { once: true })
+    try {
+      return await start()
+    } catch (error) {
+      return { type: "failed", error: String(error?.message ?? error) }
+    } finally {
+      signal?.removeEventListener("abort", abortOnSignal)
+      controller.abort()
+    }
+  }
 }
 
 export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
@@ -109,6 +164,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
   const authExpiries = new Map()
   const authSeen = new Map()
   const catalogCache = new Map()
+  const planCache = new Map()
   let catalogGeneration = 0
   // 本机导入游标：账号 → refresh/access 指纹；同一账号换了新登录态可再次导入。
   const importedLocalAccounts = new Map()
@@ -190,6 +246,8 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
     catalogGeneration += 1
     catalogCache.clear()
     catalogPending.clear()
+    planCache.clear()
+    planPending.clear()
     importedLocalAccounts.clear()
     localImportsInFlight.clear()
     refreshPending.clear()
@@ -203,11 +261,11 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
   }
 
   const rememberExpiry = (auth, expires) => {
-    const at = Number(expires) || 0
+    const expiryAt = Number(expires) || 0
     const key = cacheKeyOf(auth) || "default"
     limiterOf(auth)
-    if (at <= Date.now()) return
-    authExpiries.set(key, at)
+    if (expiryAt <= Date.now()) return
+    authExpiries.set(key, expiryAt)
     authSeen.set(key, Date.now())
     if (authExpiries.size > 64) {
       let victim = ""
@@ -279,6 +337,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
   }
 
   const catalogPending = new Map()
+  const planPending = new Map()
 
   async function loadCatalog(auth, { signal } = {}) {
     const key = cacheKeyOf(auth)
@@ -314,6 +373,46 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
     })
     catalogPending.set(key, task)
     return raceAbort(task, signal)
+  }
+
+  /** 套餐层级：目录不可用时用来挡住 Free 账号请求付费静态模型。 */
+  async function loadPlan(auth, { signal } = {}) {
+    const key = cacheKeyOf(auth)
+    const hit = planCache.get(key)
+    if (hit && Date.now() - hit.at < PLAN_TTL) {
+      remember(planCache, key, hit)
+      return hit.tier
+    }
+    const pending = planPending.get(key)
+    if (pending) return raceAbort(pending, signal)
+    const generation = catalogGeneration
+    let task
+    task = (async () => {
+      try {
+        const subscription = await fetchSubscription(fetchImpl, { token: auth.access, device, signal })
+        const tier = String(subscription?.planTier || subscription?.plan || "").trim().toLowerCase()
+        if (generation === catalogGeneration) {
+          remember(planCache, key, { at: Date.now(), tier })
+        }
+        return tier
+      } catch (error) {
+        if (isAuthFailure(error)) throw error
+        // 套餐未知时放行：目录故障不能连带把付费账号一起挡住。
+        return ""
+      }
+    })().finally(() => {
+      if (planPending.get(key) === task) planPending.delete(key)
+    })
+    planPending.set(key, task)
+    return raceAbort(task, signal)
+  }
+
+  /** 目录不是实时数据时，静态表里的付费模型只给非 Free 账号。 */
+  async function planUpgradeErrorOf(modelKey, live, auth, { signal } = {}) {
+    if (live || !staticModelNeedsPaidPlan(modelKey)) return null
+    const tier = await loadPlan(auth, { signal })
+    if (tier !== "free") return null
+    return errorResponse("MuseWork 当前套餐没有可用模型", 403, CODES.planRequired)
   }
 
   const instance = {
@@ -400,19 +499,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
                 + "若弹出「安全验证」，请等它自动完成或点一下复选框，再点「登录」；"
                 + "登录成功后会自动完成，不需要复制任何东西。",
               close: () => controller.abort(),
-              async callback(_value, { signal } = {}) {
-                const onAbort = () => controller.abort()
-                if (signal?.aborted) controller.abort()
-                else signal?.addEventListener("abort", onAbort, { once: true })
-                try {
-                  return await login
-                } catch (error) {
-                  return { type: "failed", error: String(error?.message ?? error) }
-                } finally {
-                  signal?.removeEventListener("abort", onAbort)
-                  controller.abort()
-                }
-              },
+              callback: createOauthCallback(() => login, controller),
             }
           },
         },
@@ -472,19 +559,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
               method: "auto",
               instructions: "正在读取本机 MuseWork 登录态（有多个账号时会逐个导入）…",
               close: () => controller.abort(),
-              async callback(_value, { signal } = {}) {
-                const onAbort = () => controller.abort()
-                if (signal?.aborted) controller.abort()
-                else signal?.addEventListener("abort", onAbort, { once: true })
-                try {
-                  return await start()
-                } catch (error) {
-                  return { type: "failed", error: String(error?.message ?? error) }
-                } finally {
-                  signal?.removeEventListener("abort", onAbort)
-                  controller.abort()
-                }
-              },
+              callback: createOauthCallback(start, controller),
             }
           },
         },
@@ -508,6 +583,8 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
             importedLocalAccounts.delete(cacheKeyOf(auth))
             throw Object.assign(new Error("MuseWork 登录已失效，请重新登录"), { signIn: "expired" })
           }
+          // 宿主契约：undefined = 保留旧 token，稍后重试。
+          console.warn(`[magpie-musework] 续期失败，保留旧登录态等待重试：${error?.message ?? error}`)
           return undefined
         }
       },
@@ -589,7 +666,8 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
             let body
             try {
               body = await readJsonBody(input, init)
-            } catch {
+            } catch (error) {
+              if (error?.bodyTooLarge) return errorResponse("请求体超过 32 MiB 上限", 413, CODES.invalidRequest)
               return errorResponse("请求体不是合法的 JSON", 400, CODES.invalidRequest)
             }
             if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -620,6 +698,8 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
               if (catalog.live && (!catalogEntry || catalogEntry.available === false)) {
                 return errorResponse(`MuseWork 当前账号没有可用模型：${modelKey}`, 404, CODES.modelNotFound)
               }
+              const planError = await planUpgradeErrorOf(modelKey, catalog.live, fresh, { signal })
+              if (planError) return planError
               const agent = await resolveAgentChannel(fetchImpl, {
                 token: fresh.access,
                 device,
