@@ -85,7 +85,6 @@ const CHAT_FRAMES = [
 function fakeFetch({
   chatFrames = CHAT_FRAMES,
   chatStatus = null,
-  dailyClaimed = false,
   subscription = { maxConcurrentSessions: 1, maxConcurrentTasks: 1 },
   refreshStatus = null,
 } = {}) {
@@ -101,35 +100,6 @@ function fakeFetch({
     }
     if (refreshStatus && url.endsWith("/api/v1/auth/tokens/refresh")) {
       return jsonResponse({ code: "USER_INVALID_TOKEN", message: "invalid token" }, refreshStatus)
-    }
-    if (url.includes("/api/v1/rewards-center/overview")) {
-      return jsonResponse({
-        data: {
-          credits: { total_earned: 1500, current_month_earned: 1500 },
-          checkin: {
-            available: !dailyClaimed,
-            claimed_today: dailyClaimed,
-            continuous_days: dailyClaimed ? 1 : 0,
-            today_reward_credits: dailyClaimed ? 100 : 50,
-            monthly_claimed_credits: dailyClaimed ? 50 : 0,
-          },
-          server_time: Date.now(),
-        },
-        result: "ok",
-      })
-    }
-    if (url.endsWith("/api/v1/rewards-center/checkin/claim")) {
-      return jsonResponse({
-        data: {
-          claimed_today: true,
-          continuous_days: 1,
-          today_reward_credits: 100,
-          monthly_claimed_credits: 50,
-          already_claimed: false,
-          granted_credits: 50,
-        },
-        result: "ok",
-      })
     }
     if (url.includes("/api/v1/sessions/models")) {
       return jsonResponse({
@@ -840,88 +810,6 @@ test("流式 SSE 鉴权错误会释放账号闸门", async () => {
   const text = await response.text()
   assert.match(text, /USER_INVALID_TOKEN/)
   assert.equal(plugin.auth.maxConcurrency, 1)
-})
-
-test("checkin 可领取时真正领取并返回 claimed", async () => {
-  const { impl, calls } = fakeFetch({ dailyClaimed: false })
-  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
-  const result = await plugin.auth.checkin(async () => authObject())
-  assert.equal(result.outcome, "claimed")
-  assert.equal(result.credit, 50)
-  assert.equal(result.streak, 1)
-  assert.match(result.message, /签到成功，\+50 积分/)
-  assert.ok(calls.some((call) => call.url.endsWith("/api/v1/rewards-center/checkin/claim") && call.method === "POST"))
-})
-
-test("checkin 今天已领取时返回 done，不再发领取请求", async () => {
-  const { impl, calls } = fakeFetch({ dailyClaimed: true })
-  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
-  const result = await plugin.auth.checkin(async () => authObject())
-  assert.equal(result.outcome, "done")
-  assert.equal(result.streak, 1)
-  assert.match(result.message, /今天已签到/)
-  assert.ok(!calls.some((call) => call.url.endsWith("/api/v1/rewards-center/checkin/claim")))
-})
-
-test("checkin 上游 401 → failed + 重新登录提示", async () => {
-  const impl = async (input) => {
-    const url = String(input?.url || input)
-    if (url.includes("/api/v1/rewards-center/overview")) {
-      return jsonResponse({ code: "USER_INVALID_TOKEN", message: "Invalid or expired token" }, 401)
-    }
-    return jsonResponse({ code: "NOT_FOUND", message: "not found" }, 404)
-  }
-  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
-  const result = await plugin.auth.checkin(async () => authObject())
-  assert.equal(result.outcome, "failed")
-  assert.match(result.message, /登录已失效/)
-})
-
-test("checkin 活动不可领取但今天未签 → inactive（不误报「已签到」）", async () => {
-  const impl = async (input) => {
-    const url = String(input?.url || input)
-    if (url.includes("/api/v1/rewards-center/overview")) {
-      return jsonResponse({
-        data: {
-          checkin: {
-            available: false,
-            claimed_today: false,
-            continuous_days: 0,
-            today_reward_credits: 0,
-            monthly_claimed_credits: 0,
-          },
-        },
-      })
-    }
-    return jsonResponse({ code: "NOT_FOUND", message: "not found" }, 404)
-  }
-  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
-  const result = await plugin.auth.checkin(async () => authObject())
-  assert.equal(result.outcome, "inactive")
-  assert.match(result.message, /没有可领取的每日奖励/)
-})
-
-test("checkin 可领取但领取路由 404 → inactive，不再当成失败重试", async () => {
-  const calls = []
-  const impl = async (input, init = {}) => {
-    const url = String(input?.url || input)
-    calls.push({ url, method: String(init?.method || "GET").toUpperCase() })
-    if (url.includes("/api/v1/rewards-center/overview")) {
-      return jsonResponse({
-        data: { checkin: { available: true, claimed_today: false, today_reward_credits: 50 } },
-        result: "ok",
-      })
-    }
-    if (url.endsWith("/api/v1/rewards-center/checkin/claim")) {
-      return new Response("404 page not found", { status: 404, headers: { "Content-Type": "text/plain" } })
-    }
-    return jsonResponse({ code: "NOT_FOUND", message: "not found" }, 404)
-  }
-  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
-  const result = await plugin.auth.checkin(async () => authObject())
-  assert.equal(result.outcome, "inactive")
-  assert.match(result.message, /暂未提供领取接口/)
-  assert.ok(calls.some((call) => call.url.endsWith("/api/v1/rewards-center/checkin/claim") && call.method === "POST"))
 })
 
 test("登录只保留浏览器登录与从本机导入两个入口", async () => {

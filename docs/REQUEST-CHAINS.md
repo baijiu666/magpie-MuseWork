@@ -14,8 +14,6 @@ magpie 宿主
    │                                                   POST /api/v1/sessions/{id}/delete
    │  ③ /v1/magpie/quotas      → auth.usage()        → GET  /api/v1/credits/balance
    │                                                   GET  /api/v1/subscription
-   │  ④ 每日签到               → auth.checkin()      → GET  /api/v1/daily-rewards/status
-   │                                                   POST /api/v1/daily-rewards/claim
    └─ 登录/续期                → auth.methods/refresh → POST /api/v2/auth/sessions（插件不调用）
                                                        POST /api/v1/auth/tokens/refresh
                                                        GET  /api/v1/users/self
@@ -242,37 +240,7 @@ GET /api/v1/subscription
 卡片：`used = Σ(total-remaining)`、`limit = Σtotal`、`resetsAt = 北京时间次日 00:00`；
 `plan = tier_label`。缓存 60 秒。
 
-## 7. 签到链路
-
-```http
-GET /api/v1/daily-rewards/status
-```
-
-```json
-{"data":{"server_now":1794688853877,"claimed_today":false,"claimable":true,
-  "continuous_days":0,"today_reward":50,"monthly_claimed":0,
-  "next_claim_at":1794758400000,"reward_steps":[50,100,150,200,300]},"result":"ok"}
-```
-
-可领 →
-
-```http
-POST /api/v1/daily-rewards/claim
-Content-Type: application/json
-
-{}
-```
-
-```json
-{"data":{"claimed_today":true,"claimable":false,"continuous_days":1,
-  "today_reward":100,"monthly_claimed":50,"next_claim_at":1794758400000,
-  "reward_steps":[50,100,150,200,300],"already_claimed":false,"granted_credits":50},"result":"ok"}
-```
-
-映射：`claimed_today` → `done`；`!claimable` → `inactive`；`granted_credits>0` → `claimed`；
-401 → `failed`。领取后 `today_reward` 变下一档。
-
-## 8. 宿主侧（Magpie → 插件）
+## 7. 宿主侧（Magpie → 插件）
 
 | 请求 | 插件入口 | 说明 |
 |---|---|---|
@@ -280,9 +248,8 @@ Content-Type: application/json
 | `GET /v1/models/{id}` | `loader.fetch` | 返回单个模型；不存在/不可用 → 404 |
 | `POST /v1/chat/completions` | `loader.fetch` | 只实现这些和 `/models`，其它 501 |
 | `GET /v1/magpie/quotas` | `auth.usage()` | 积分窗口 |
-| 每日调度 | `auth.checkin()` | 北京时间每账号每天一次 |
 
-## 9. 重试 / 并发链路
+## 8. 重试 / 并发链路
 
 | 情况 | 行为 |
 |---|---|

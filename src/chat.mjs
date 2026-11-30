@@ -4,15 +4,6 @@ import { chatErrorStatus, errorCode, httpError, isAuthFailure, upstreamError } f
 import { authHeaders, jsonHeaders, readLimitedText, requestJson, requestJsonOrThrow } from "./http.mjs"
 import { MuseTranslator } from "./translate.mjs"
 
-const LABELS = Object.freeze({
-  system: "【系统提示】",
-  developer: "【系统提示】",
-  user: "【用户】",
-  assistant: "【助手】",
-  tool: "【工具结果】",
-  function: "【工具结果】",
-})
-
 const MAX_CONTENT_CHARS = 1_000_000
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 const MAX_TOTAL_IMAGE_BYTES = 16 * 1024 * 1024
@@ -82,11 +73,7 @@ export function buildContent(messages) {
     })
   }
 
-  const onlyUser = list.length === 1 && String(list[0].role ?? "").toLowerCase() === "user"
-
   for (const message of list) {
-    const role = String(message.role ?? "user").toLowerCase()
-    const label = onlyUser ? "" : (LABELS[role] ?? `【${role}】`)
     const pieces = []
     let buffer = ""
     const flush = () => {
@@ -121,24 +108,12 @@ export function buildContent(messages) {
     }
     flush()
 
-    if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
-      const calls = message.tool_calls.map((call) => {
-        const name = typeof call?.function?.name === "string" && call.function.name ? call.function.name : "tool"
-        const args = typeof call?.function?.arguments === "string" ? call.function.arguments : "{}"
-        return `调用 ${name}(${args})`
-      }).join("\n")
-      if (calls) pieces.push({ type: "text", text: calls })
-    }
-
-    let labelled = false
     for (const piece of pieces) {
       if (piece.type === "image") {
         pushImage(piece.url)
         continue
       }
-      const text = !labelled && label ? `${label}\n${piece.text}` : piece.text
-      labelled = true
-      pushText(text)
+      pushText(piece.text)
     }
   }
 

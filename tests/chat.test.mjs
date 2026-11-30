@@ -11,7 +11,7 @@ test("单条 user 消息保持原文（不加角色标记）", () => {
   assert.equal(content[0].text, "你好")
 })
 
-test("多轮对话带角色标记，且相邻文本合并", () => {
+test("多轮对话按原文合并，不注入角色标记", () => {
   const content = buildContent([
     { role: "system", content: "你是助手" },
     { role: "user", content: "第一问" },
@@ -19,10 +19,8 @@ test("多轮对话带角色标记，且相邻文本合并", () => {
     { role: "user", content: "第二问" },
   ])
   assert.equal(content.length, 1)
-  assert.match(content[0].text, /【系统提示】\n你是助手/)
-  assert.match(content[0].text, /【用户】\n第一问/)
-  assert.match(content[0].text, /【助手】\n第一答/)
-  assert.match(content[0].text, /【用户】\n第二问/)
+  assert.equal(content[0].text, "你是助手\n\n第一问\n\n第一答\n\n第二问")
+  assert.doesNotMatch(content[0].text, /【/)
 })
 
 test("data URL 图片 → image 块（base64 + media_type）", () => {
@@ -87,7 +85,7 @@ test("http(s) 图片 → image.source.url", () => {
   assert.equal(content[0].image.source.url, "https://example.com/a.png")
 })
 
-test("助手历史 tool_calls 会以文本回放", () => {
+test("助手历史 tool_calls 不再注入文本", () => {
   const content = buildContent([
     { role: "user", content: "查一下" },
     {
@@ -97,16 +95,18 @@ test("助手历史 tool_calls 会以文本回放", () => {
     },
     { role: "tool", content: "结果" },
   ])
-  assert.match(content[0].text, /【助手】\n调用 web_search\(\{"q":"x"\}\)/)
+  assert.equal(content[0].text, "查一下\n\n结果")
+  assert.doesNotMatch(content[0].text, /调用|【/)
 })
 
-test("tool 消息带【工具结果】", () => {
+test("tool 消息只保留原文", () => {
   const content = buildContent([
     { role: "user", content: "查天气" },
     { role: "assistant", content: "" },
     { role: "tool", content: "晴 25℃" },
   ])
-  assert.match(content[0].text, /【工具结果】\n晴 25℃/)
+  assert.equal(content[0].text, "查天气\n\n晴 25℃")
+  assert.doesNotMatch(content[0].text, /【工具结果】/)
 })
 
 test("空 messages → 空数组", () => {
