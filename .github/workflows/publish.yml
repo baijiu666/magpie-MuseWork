@@ -1,0 +1,59 @@
+name: publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Upgrade npm
+        run: npm install -g npm@latest
+      - name: Check the repository URL
+        run: |
+          url="$(node -p "(() => { const manifest = JSON.parse(require('fs').readFileSync('package.json', 'utf8')); return (manifest.repository && manifest.repository.url) || manifest.repository || '' })()")"
+          url="${url#git+}"
+          url="${url%.git}"
+          want="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          want="${want%.git}"
+          if [ "${url,,}" != "${want,,}" ]; then
+            echo "package.json repository is ${url:-<missing>}; expected ${want}" >&2
+            echo "set repository.url to this repository before you publish" >&2
+            exit 1
+          fi
+      - name: Check the tag against the version
+        run: |
+          version="$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version")"
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$version" != "$tag" ]; then
+            echo "tag $GITHUB_REF_NAME does not match package.json $version" >&2
+            echo "bump the version, commit it, and tag that commit" >&2
+            exit 1
+          fi
+      - name: Test
+        run: npm test --silent
+      - name: Publish to npm
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NPM_TOKEN}" ]; then
+            printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > "${HOME}/.npmrc"
+            echo "Publish with the NPM_TOKEN secret."
+          else
+            echo "Publish with trusted publishing (OIDC)."
+          fi
+          npm publish --provenance --access public
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
