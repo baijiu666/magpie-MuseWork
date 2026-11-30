@@ -1,7 +1,4 @@
 import { remember } from "./cache.mjs"
-import { BASE, PATHS } from "./constants.mjs"
-import { httpError, upstreamError } from "./errors.mjs"
-import { authHeaders, jsonHeaders, requestJson, requestJsonOrThrow, unwrap } from "./http.mjs"
 import { fetchBalance, fetchSubscription } from "./catalog.mjs"
 
 const USAGE_TTL = 60_000
@@ -117,57 +114,3 @@ export function clearUsageCache(accountKey = "") {
   }
 }
 
-function browserTimeZone() {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai"
-  } catch {
-    return "Asia/Shanghai"
-  }
-}
-
-function rewardOf(data) {
-  const checkin = data?.checkin && typeof data.checkin === "object" ? data.checkin : (data ?? {})
-  return {
-    available: checkin.available === true,
-    claimedToday: checkin.claimed_today === true || checkin.claimedToday === true,
-    continuousDays: nonNegativeNumber(checkin.continuous_days ?? checkin.continuousDays ?? checkin.streak_days ?? checkin.streak),
-    monthlyClaimed: nonNegativeNumber(checkin.monthly_claimed_credits ?? checkin.monthly_claimed ?? checkin.monthlyClaimed),
-    alreadyClaimed: checkin.already_claimed === true,
-    grantedCredits: nonNegativeNumber(checkin.granted_credits ?? checkin.grantedCredits ?? checkin.credits),
-  }
-}
-
-export async function fetchDailyRewardStatus(fetchImpl, { token, device, signal } = {}) {
-  const url = `${BASE}${PATHS.rewardsOverview}?timezone=${encodeURIComponent(browserTimeZone())}`
-  const data = await requestJsonOrThrow(fetchImpl, url, {
-    method: "GET",
-    headers: authHeaders(token, device),
-    signal,
-    timeoutMs: 20_000,
-    maxBytes: 1024 * 1024,
-  })
-  if (!data || typeof data !== "object") {
-    throw upstreamError("MuseWork 每日奖励响应为空", 502, { internal: true })
-  }
-  return rewardOf(data)
-}
-
-export async function claimDailyReward(fetchImpl, { token, device, signal } = {}) {
-  const { response, body } = await requestJson(fetchImpl, `${BASE}${PATHS.rewardsClaim}`, {
-    method: "POST",
-    headers: jsonHeaders(token, device),
-    body: "{}",
-    signal,
-    timeoutMs: 30_000,
-    maxBytes: 1024 * 1024,
-  })
-  if (response.status === 404) {
-    return { ...rewardOf({}), unavailable: true }
-  }
-  if (!response.ok) throw httpError(response.status, body)
-  const data = unwrap(body)
-  if (!data || typeof data !== "object") {
-    throw upstreamError("MuseWork 每日奖励领取响应为空", 502, { internal: true })
-  }
-  return rewardOf(data)
-}

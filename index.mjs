@@ -43,10 +43,8 @@ import {
   upstreamError,
 } from "./src/errors.mjs"
 import {
-  claimDailyReward,
   clearUsageCache,
   computeUsage,
-  fetchDailyRewardStatus,
 } from "./src/usage.mjs"
 
 const CATALOG_TTL = 10 * 60_000
@@ -722,54 +720,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
         }
       },
 
-      async checkin(getAuth) {
-        const auth = await getAuth()
-        if (!auth?.access) return { outcome: "failed", message: "未登录" }
-        try {
-          const status = await fetchDailyRewardStatus(fetchImpl, { token: auth.access, device })
-          if (status.claimedToday) {
-            return {
-              outcome: "done",
-              ...(status.continuousDays > 0 ? { streak: status.continuousDays } : {}),
-              message: `今天已签到（连续 ${status.continuousDays} 天，本月已领 ${status.monthlyClaimed} 积分）`,
-            }
-          }
-          if (!status.available) {
-            return { outcome: "inactive", message: "当前没有可领取的每日奖励（活动未开启或已达上限）" }
-          }
-
-          const claimed = await claimDailyReward(fetchImpl, { token: auth.access, device })
-          if (claimed.unavailable) {
-            return { outcome: "inactive", message: "今日签到已开放，但上游暂未提供领取接口（rewards-center），已跳过" }
-          }
-          clearUsageCache(cacheKeyOf(auth))
-          if (claimed.alreadyClaimed || (claimed.claimedToday && claimed.grantedCredits === 0)) {
-            return {
-              outcome: "done",
-              ...(claimed.continuousDays > 0 ? { streak: claimed.continuousDays } : {}),
-              message: "今天已签到",
-            }
-          }
-          if (claimed.grantedCredits > 0) {
-            return {
-              outcome: "claimed",
-              credit: claimed.grantedCredits,
-              ...(claimed.continuousDays > 0 ? { streak: claimed.continuousDays } : {}),
-              message: `签到成功，+${claimed.grantedCredits} 积分（连续 ${claimed.continuousDays} 天）`,
-            }
-          }
-          return { outcome: "failed", message: "领取请求已发送，但服务端没有返回 granted_credits" }
-        } catch (error) {
-          if (error?.accountDisabled) {
-            return { outcome: "failed", message: "MuseWork 账号已被封禁/禁用" }
-          }
-          if (isAuthFailure(error)) {
-            forgetLimiter(auth)
-            return { outcome: "failed", message: "MuseWork 登录已失效，请重新登录" }
-          }
-          return { outcome: "failed", message: String(error?.message ?? error) }
-        }
-      },
     },
 
     provider: {

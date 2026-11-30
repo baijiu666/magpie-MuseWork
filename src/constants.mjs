@@ -20,8 +20,6 @@ export const PATHS = Object.freeze({
   balance: "/api/v1/credits/balance",
   subscription: "/api/v1/subscription",
   ledger: "/api/v1/credits/ledger",
-  rewardsOverview: "/api/v1/rewards-center/overview",
-  rewardsClaim: "/api/v1/rewards-center/checkin/claim",
 })
 
 export const REASONING_EFFORTS = Object.freeze(["low", "medium", "high", "extra_high", "max"])
