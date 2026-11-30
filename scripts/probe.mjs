@@ -1,12 +1,3 @@
-// 真机探针：用本机 MuseWork 登录态跑一遍插件自己的链路。
-//
-//   node scripts/probe.mjs            # 模型目录 + 流式对话
-//   node scripts/probe.mjs --image    # 带一张 1×1 PNG，验证图片块
-//   node scripts/probe.mjs --plain    # 非流式（折叠成 chat.completion）
-//   node scripts/probe.mjs --usage    # 额度卡片
-//
-// 从本机客户端导入第一个账号；设备身份写临时目录，不污染 ~/.config/magpie。
-
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -15,58 +6,57 @@ import { MuseWorkAuthPlugin } from "../index.mjs"
 import { BASE, LOGIN_LABELS, PATHS } from "../src/constants.mjs"
 import { SSELines } from "../src/sse.mjs"
 
-// 插件工厂会调 loadDevice()：给探针一个一次性配置目录，跑完删掉。
 if (!process.env.MAGPIE_CONFIG_DIR?.trim()) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-probe-"))
-  process.env.MAGPIE_CONFIG_DIR = dir
+  const tempConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-probe-"))
+  process.env.MAGPIE_CONFIG_DIR = tempConfigDir
   process.on("exit", () => {
-    try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+    try { fs.rmSync(tempConfigDir, { recursive: true, force: true }) } catch {}
   })
 }
 
-const args = new Set(process.argv.slice(2))
-const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+const cliArgs = new Set(process.argv.slice(2))
+const pixelPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 
 const plugin = await MuseWorkAuthPlugin({}, {})
-const method = plugin.auth.methods.find((item) => item.label === LOGIN_LABELS.local)
-if (!method) throw new Error("没有可用的登录方式")
-const flow = await method.authorize()
-const auth = await flow.callback()
-if (auth.type !== "success") {
-  console.error("登录失败：", auth)
+const loginMethod = plugin.auth.methods.find((candidate) => candidate.label === LOGIN_LABELS.local)
+if (!loginMethod) throw new Error("没有可用的登录方式")
+const authorizeFlow = await loginMethod.authorize()
+const loginResult = await authorizeFlow.callback()
+if (loginResult.type !== "success") {
+  console.error("登录失败：", loginResult)
   process.exit(1)
 }
-console.log("登录：", { accountId: auth.accountId, uid: auth.uid, expires: new Date(auth.expires).toISOString() })
+console.log("登录：", { accountId: loginResult.accountId, uid: loginResult.uid, expires: new Date(loginResult.expires).toISOString() })
 
-const getAuth = async () => auth
+const getAuth = async () => loginResult
 const loader = await plugin.auth.loader(getAuth)
 
-const modelsRes = await loader.fetch(new URL(PATHS.models, BASE).toString(), { method: "GET" })
-if (!modelsRes.ok) throw new Error(`模型目录 HTTP ${modelsRes.status}`)
-console.log("模型：", (await modelsRes.json()).data.map((m) => `${m.id} (${m.name})`).join(", "))
+const modelsResponse = await loader.fetch(new URL(PATHS.models, BASE).toString(), { method: "GET" })
+if (!modelsResponse.ok) throw new Error(`模型目录 HTTP ${modelsResponse.status}`)
+console.log("模型：", (await modelsResponse.json()).data.map((model) => `${model.id} (${model.name})`).join(", "))
 
-const providerModels = await plugin.provider.models({}, { auth })
+const providerModels = await plugin.provider.models({}, { auth: loginResult })
 console.log("provider.models：", Object.keys(providerModels).join(", "))
 
-if (args.has("--usage")) {
+if (cliArgs.has("--usage")) {
   const usage = await plugin.auth.usage(getAuth)
   console.log("额度：", JSON.stringify(usage, null, 2))
 }
 
 const messages = [{ role: "user", content: "Say hi in one word." }]
-if (args.has("--image")) {
+if (cliArgs.has("--image")) {
   messages[0] = {
     role: "user",
     content: [
       { type: "text", text: "What color is this image? Answer in one word." },
-      { type: "image_url", image_url: { url: `data:image/png;base64,${png}` } },
+      { type: "image_url", image_url: { url: `data:image/png;base64,${pixelPngBase64}` } },
     ],
   }
 }
 
-const body = {
+const requestBody = {
   model: "deepseek-v4-1-flash",
-  stream: !args.has("--plain"),
+  stream: !cliArgs.has("--plain"),
   messages,
   reasoning_effort: "medium",
 }
@@ -74,19 +64,19 @@ const body = {
 const response = await loader.fetch("https://museai.im/api/v1/chat/completions", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify(body),
+  body: JSON.stringify(requestBody),
 })
 console.log("HTTP", response.status, response.headers.get("content-type"))
-if (args.has("--plain")) {
-  const text = await response.text()
-  console.log("非流式：", text.slice(0, 2000))
+if (cliArgs.has("--plain")) {
+  const responseText = await response.text()
+  console.log("非流式：", responseText.slice(0, 2000))
 } else {
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   const lines = new SSELines()
   let content = ""
   let reasoning = ""
-  const consume = (events) => {
+  const consumeEventFrames = (events) => {
     for (const { event, data } of events) {
       if (!data || data === "[DONE]") continue
       let frame
@@ -103,9 +93,9 @@ if (args.has("--plain")) {
     const { done, value } = await reader.read()
     const chunk = decoder.decode(value, { stream: !done })
     if (chunk) process.stdout.write(chunk)
-    consume(lines.push(chunk))
+    consumeEventFrames(lines.push(chunk))
     if (done) {
-      consume(lines.finish())
+      consumeEventFrames(lines.finish())
       break
     }
   }

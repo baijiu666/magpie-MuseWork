@@ -54,7 +54,6 @@ test("localAppHomes 覆盖官方 .musa 与三个平台的 Electron 数据目录"
 })
 
 test("localUserDirName 用 sha256 前 32 位，稳定不变", () => {
-  // 固定向量：sha256("musa-browser-v1\0" + uid) 的十六进制前 32 位。
   assert.equal(localUserDirName("10000000001"), "d350f2897c0198f104ddd64b014b4786")
 })
 
@@ -72,12 +71,10 @@ test("normalizeCredential 客户端 token / 网页 localStorage 共用一套归�
   assert.equal(client.accountId, "10000000001")
   assert.equal(client.source, "active")
 
-  // 客户端登出标记只在 checkSession 时生效。
   const loggedOut = { access_token: TOKEN, credential_session: { loggedIn: false } }
   assert.equal(normalizeCredential(loggedOut, { source: "active", checkSession: true }), null)
   assert.ok(normalizeCredential(loggedOut, { source: "browser", requireJwt: true }))
 
-  // 网页路径要求 JWT 形状；外部的 musa_uid 优先于 JWT 声明。
   assert.equal(normalizeCredential({ access_token: "no-dot" }, { requireJwt: true }), null)
   assert.equal(normalizeCredential({ access_token: "one.two" }, { requireJwt: true }), null)
   assert.equal(normalizeCredential({ access_token: "one.@@.three" }, { requireJwt: true }), null)
@@ -152,7 +149,7 @@ test("readLocalAccounts 返回全部账号，active 优先且不重复", (t) => 
 
   const list = readLocalAccounts({ MAGPIE_MUSEWORK_HOME: home })
   assert.equal(list.length, 2)
-  assert.equal(userIdOf(list[0].access), "10000000001") // active-account 优先
+  assert.equal(userIdOf(list[0].access), "10000000001")
   assert.equal(userIdOf(list[1].access), "10000000002")
 })
 
