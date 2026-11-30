@@ -1,7 +1,7 @@
 import { remember } from "./cache.mjs"
 import { BASE, PATHS } from "./constants.mjs"
-import { upstreamError } from "./errors.mjs"
-import { authHeaders, jsonHeaders, requestJsonOrThrow } from "./http.mjs"
+import { httpError, upstreamError } from "./errors.mjs"
+import { authHeaders, jsonHeaders, requestJson, requestJsonOrThrow, unwrap } from "./http.mjs"
 import { fetchBalance, fetchSubscription } from "./catalog.mjs"
 
 const USAGE_TTL = 60_000
@@ -117,19 +117,36 @@ export function clearUsageCache(accountKey = "") {
   }
 }
 
+function browserTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai"
+  } catch {
+    return "Asia/Shanghai"
+  }
+}
+
+// 上游把每日签到从 /daily-rewards/* 迁到了 /rewards-center/*：
+// overview 里用 checkin.available 表示今天是否有可领取的奖励。
+// 兼容旧字段，便于上游继续调整响应结构时不必再改插件。
 function rewardOf(data) {
+  const checkin = data?.checkin && typeof data.checkin === "object" ? data.checkin : (data ?? {})
+  const available = checkin.available === true
+  const claimedToday = checkin.claimed_today === true || checkin.claimedToday === true
   return {
-    claimedToday: data.claimed_today === true,
-    claimable: data.claimable !== false,
-    continuousDays: nonNegativeNumber(data.continuous_days),
-    monthlyClaimed: nonNegativeNumber(data.monthly_claimed),
-    alreadyClaimed: data.already_claimed === true,
-    grantedCredits: nonNegativeNumber(data.granted_credits),
+    available,
+    claimedToday,
+    claimable: available && !claimedToday,
+    continuousDays: nonNegativeNumber(checkin.continuous_days ?? checkin.continuousDays ?? checkin.streak_days ?? checkin.streak),
+    monthlyClaimed: nonNegativeNumber(checkin.monthly_claimed_credits ?? checkin.monthly_claimed ?? checkin.monthlyClaimed),
+    alreadyClaimed: checkin.already_claimed === true,
+    grantedCredits: nonNegativeNumber(checkin.granted_credits ?? checkin.grantedCredits ?? checkin.credits),
+    todayReward: nonNegativeNumber(checkin.today_reward_credits ?? checkin.today_reward ?? checkin.todayReward),
   }
 }
 
 export async function fetchDailyRewardStatus(fetchImpl, { token, device, signal } = {}) {
-  const data = await requestJsonOrThrow(fetchImpl, `${BASE}${PATHS.dailyStatus}`, {
+  const url = `${BASE}${PATHS.rewardsOverview}?timezone=${encodeURIComponent(browserTimeZone())}`
+  const data = await requestJsonOrThrow(fetchImpl, url, {
     method: "GET",
     headers: authHeaders(token, device),
     signal,
@@ -143,7 +160,7 @@ export async function fetchDailyRewardStatus(fetchImpl, { token, device, signal 
 }
 
 export async function claimDailyReward(fetchImpl, { token, device, signal } = {}) {
-  const data = await requestJsonOrThrow(fetchImpl, `${BASE}${PATHS.dailyClaim}`, {
+  const { response, body } = await requestJson(fetchImpl, `${BASE}${PATHS.rewardsClaim}`, {
     method: "POST",
     headers: jsonHeaders(token, device),
     body: "{}",
@@ -151,6 +168,13 @@ export async function claimDailyReward(fetchImpl, { token, device, signal } = {}
     timeoutMs: 30_000,
     maxBytes: 1024 * 1024,
   })
+  // 上游当前未公开领取写接口；404 说明路由不存在，按“暂不可领取”降级，
+  // 避免插件每 30 分钟把它当成失败重试。
+  if (response.status === 404) {
+    return { ...rewardOf({}), unavailable: true }
+  }
+  if (!response.ok) throw httpError(response.status, body)
+  const data = unwrap(body)
   if (!data || typeof data !== "object") {
     throw upstreamError("MuseWork 每日奖励领取响应为空", 502, { internal: true })
   }
