@@ -4,7 +4,6 @@ import os from "node:os"
 import path from "node:path"
 import test from "node:test"
 
-// 设备身份文件写到临时目录，别碰真实的 ~/.config/magpie
 process.env.MAGPIE_CONFIG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "musework-mount-"))
 process.on("exit", () => {
   try { fs.rmSync(process.env.MAGPIE_CONFIG_DIR, { recursive: true, force: true }) } catch {}
@@ -697,7 +696,6 @@ test("maxConcurrency 随单账号套餐升降", async () => {
   await plugin.auth.usage(async () => auth)
   assert.equal(plugin.auth.maxConcurrency, 5)
 
-  // 套餐降级：同一个账号再拉一次额度，全局并发数应跟着降到 1。
   quota.maxConcurrentSessions = 1
   quota.maxConcurrentTasks = 1
   clearUsageCache(auth.uid)
@@ -778,12 +776,10 @@ test("maxConcurrency 剔除 30 分钟没再出现的账号", async (t) => {
   await plugin.auth.usage(async () => auth)
   assert.equal(plugin.auth.maxConcurrency, 5)
 
-  // 账号登出没有回调：超过空闲窗口后，全局并发数应回落到默认值。
   t.mock.timers.tick(31 * 60_000)
   assert.equal(plugin.auth.maxConcurrency, 1)
   assert.equal(plugin.auth.maxAccounts, 1)
 
-  // 账号再次活跃时，重建闸门必须沿用已知的付费限额而不是退回 1。
   await plugin.auth.loader(async () => auth)
   assert.equal(plugin.auth.maxConcurrency, 5)
   assert.equal(plugin.auth.maxAccounts, 1)
@@ -965,7 +961,6 @@ test("新 token 资料请求 401 时也不再次续期", async (t) => {
 
 test("登录成功后 refreshLead 立即采用新 token 寿命", async (t) => {
   const expires = Date.now() + 2 * 3600_000
-  // 只给 JWT exp，不给 expires_at；登录后也必须立即记住有效期。
   localHome(t, [{
     uid: "10000000001",
     access: jwt({ user_id: "10000000001", exp: Math.floor(expires / 1000) }),
@@ -1045,7 +1040,6 @@ test("本机有多个账号时逐个导入，导入完给出提示", async (t) =
     }))
   }
 
-  // /users/self 按 token 里的 uid 返回不同资料，其余端点不需要。
   const impl = async (input, init = {}) => {
     const url = typeof input === "string" ? input : String(input?.url || "")
     if (url.endsWith("/api/v1/users/self")) {
@@ -1069,7 +1063,6 @@ test("本机有多个账号时逐个导入，导入完给出提示", async (t) =
   assert.equal(third.type, "failed")
   assert.match(third.error, /都已导入/)
 
-  // 宿主登出（loader 拿不到 auth）后游标复位，可以重新导入。
   await plugin.auth.loader(async () => ({}))
   const fourth = await (await method.authorize()).callback()
   assert.equal(fourth.type, "success")

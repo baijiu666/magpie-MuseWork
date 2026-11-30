@@ -159,7 +159,6 @@ test("model_request 组件不往外发；tool_call 只看 content 参数", () =>
   frames.push(...translator.push(sse("component.content", {
     component_type: "model_request", id: "m1", payload: { delta: "内部活动" },
   }, 2)))
-  // 没有 component.start 的孤儿 tool_call 内容不会展示
   frames.push(...translator.push(sse("component.content", {
     component_type: "tool_call", id: "tc1", payload: { delta: "bash" },
   }, 3)))

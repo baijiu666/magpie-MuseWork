@@ -1,13 +1,3 @@
-// 模型指纹：抓「真实上游模型 id」+ 跑身份/行为探针。
-//
-//   node scripts/fingerprint.mjs
-//   node scripts/fingerprint.mjs gpt-6-astra
-//
-// 从本机客户端导入第一个账号。最有价值的是 model_request 的 component.end
-// 里的 model_timing.model —— 那是服务端实际调用的上游模型 id（例如
-// deepseek-v4-1-flash-261017）。再配合身份问答 / 知识截止 / 行为探针，
-// 可以判断「GPT-6 Astra」是不是真的。
-
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -20,32 +10,30 @@ import { loadDevice } from "../src/device.mjs"
 import { SSELines } from "../src/sse.mjs"
 import { authHeaders } from "../src/http.mjs"
 
-// 指纹脚本只做取证：设备身份写临时目录，跑完删掉。
 if (!process.env.MAGPIE_CONFIG_DIR?.trim()) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-fingerprint-"))
-  process.env.MAGPIE_CONFIG_DIR = dir
+  const tempConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-fingerprint-"))
+  process.env.MAGPIE_CONFIG_DIR = tempConfigDir
   process.on("exit", () => {
-    try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+    try { fs.rmSync(tempConfigDir, { recursive: true, force: true }) } catch {}
   })
 }
 const plugin = await MuseWorkAuthPlugin({}, {})
-const method = plugin.auth.methods.find((m) => m.label === LOGIN_LABELS.local)
-if (!method) throw new Error("没有可用的本机导入登录方式")
-const flow = await method.authorize()
-const auth = await flow.callback()
-if (auth.type !== "success") throw new Error(`登录失败：${auth.error || "unknown"}`)
-const token = auth.access
+const loginMethod = plugin.auth.methods.find((candidate) => candidate.label === LOGIN_LABELS.local)
+if (!loginMethod) throw new Error("没有可用的本机导入登录方式")
+const authorizeFlow = await loginMethod.authorize()
+const loginResult = await authorizeFlow.callback()
+if (loginResult.type !== "success") throw new Error(`登录失败：${loginResult.error || "unknown"}`)
+const token = loginResult.access
 const device = loadDevice()
 
-const models = process.argv.slice(2).filter((arg) => !arg.startsWith("-"))
+const requestedModels = process.argv.slice(2).filter((arg) => !arg.startsWith("-"))
 const idOnly = process.argv.includes("--id-only")
 
-const agent = await resolveAgentChannel(fetch, { token, device, cacheKey: auth.uid })
+const agentChannel = await resolveAgentChannel(fetch, { token, device, cacheKey: loginResult.uid })
 
-/** 发一轮，返回 { reply, timing, error }；保留原始 SSE 里的 model_timing。 */
-async function run(model, prompt, effort = "medium") {
+async function runModelRound(modelKey, prompt, effort = "medium") {
   const session = await createSession(fetch, {
-    token, device, agentId: agent.agentId, channelId: agent.channelId, modelKey: model, reasoningEffort: effort,
+    token, device, agentId: agentChannel.agentId, channelId: agentChannel.channelId, modelKey, reasoningEffort: effort,
   })
   try {
     const response = await requestChat(fetch, {
@@ -57,7 +45,7 @@ async function run(model, prompt, effort = "medium") {
         agent_id: session.agentId,
         content: buildContent([{ role: "user", content: prompt }]),
         subscribe_stream: true,
-        model_key: model,
+        model_key: modelKey,
         reasoning_effort: effort,
         user_timezone: timezoneOf(),
       },
@@ -69,21 +57,21 @@ async function run(model, prompt, effort = "medium") {
     let reasoning = ""
     let timing = null
     let error = null
-    const consume = (events) => {
+    const consumeEventFrames = (events) => {
       for (const { event, data } of events) {
         if (!data) continue
-        let json
-        try { json = JSON.parse(data) } catch { continue }
-        if (event === "component.content" && json.component_type === "reply") reply += json.payload?.content_delta || ""
-        if (event === "component.content" && json.component_type === "reasoning") reasoning += json.payload?.delta || ""
-        if (event === "component.end" && json.component_type === "model_request") timing = json.payload?.model_timing || null
-        if (event === "error") error = json
+        let frame
+        try { frame = JSON.parse(data) } catch { continue }
+        if (event === "component.content" && frame.component_type === "reply") reply += frame.payload?.content_delta || ""
+        if (event === "component.content" && frame.component_type === "reasoning") reasoning += frame.payload?.delta || ""
+        if (event === "component.end" && frame.component_type === "model_request") timing = frame.payload?.model_timing || null
+        if (event === "error") error = frame
       }
     }
     while (!error) {
       const { done, value } = await reader.read()
-      consume(lines.push(decoder.decode(value, { stream: !done })))
-      if (done) { consume(lines.finish()); break }
+      consumeEventFrames(lines.push(decoder.decode(value, { stream: !done })))
+      if (done) { consumeEventFrames(lines.finish()); break }
     }
     return { reply, reasoning, timing, error }
   } finally {
@@ -102,24 +90,24 @@ const PROBES = [
 
 console.log("=".repeat(70))
 console.log("模型目录（/api/v1/sessions/models）")
-const catalog = await plugin.provider.models({}, { auth })
-const targets = models.length ? models : Object.keys(catalog)
-for (const [id, entry] of Object.entries(catalog)) {
-  console.log(`  ${id.padEnd(22)} ${String(entry.name).padEnd(24)} rate=${entry.rate ?? "-"} efforts=${Object.keys(entry.variants || {}).join("/") || "-"}`)
+const catalog = await plugin.provider.models({}, { auth: loginResult })
+const targetModels = requestedModels.length ? requestedModels : Object.keys(catalog)
+for (const [modelId, entry] of Object.entries(catalog)) {
+  console.log(`  ${modelId.padEnd(22)} ${String(entry.name).padEnd(24)} rate=${entry.rate ?? "-"} efforts=${Object.keys(entry.variants || {}).join("/") || "-"}`)
 }
 
 console.log("\n" + "=".repeat(70))
 console.log("① 真实上游模型 id（model_timing.model）")
-const upstream = new Map()
-for (const model of targets) {
-  const result = await run(model, "只回答一个字：好")
+const upstreamModelIds = new Map()
+for (const model of targetModels) {
+  const result = await runModelRound(model, "只回答一个字：好")
   if (result.error) {
     console.log(`  ${model.padEnd(22)} ERROR ${result.error.code || ""} ${result.error.message || ""}`)
     continue
   }
-  const real = result.timing?.model || "(未返回)"
-  upstream.set(model, real)
-  console.log(`  ${model.padEnd(22)} → ${real}   (status=${result.timing?.status || "?"}, first_token=${result.timing?.first_token_ms ?? "?"}ms)`)
+  const upstreamModelId = result.timing?.model || "(未返回)"
+  upstreamModelIds.set(model, upstreamModelId)
+  console.log(`  ${model.padEnd(22)} → ${upstreamModelId}   (status=${result.timing?.status || "?"}, first_token=${result.timing?.first_token_ms ?? "?"}ms)`)
 }
 
 if (idOnly) {
@@ -129,29 +117,29 @@ if (idOnly) {
 
 console.log("\n" + "=".repeat(70))
 console.log("② 身份问答（每个模型）")
-for (const model of targets) {
-  const result = await run(model, IDENTITY_PROMPT)
+for (const model of targetModels) {
+  const result = await runModelRound(model, IDENTITY_PROMPT)
   if (result.error) { console.log(`  [${model}] ERROR ${result.error.code}: ${result.error.message}`); continue }
   console.log(`  [${model}] → ${result.reply.trim().replace(/\s+/g, " ").slice(0, 200)}`)
 }
 
 console.log("\n" + "=".repeat(70))
 console.log("③ 知识截止 + 行为探针（重点看 gpt-6-astra）")
-for (const model of targets) {
-  const cutoff = await run(model, CUTOFF_PROMPT)
-  console.log(`\n  ── ${model} (${upstream.get(model) || "?"}) ──`)
+for (const model of targetModels) {
+  const cutoff = await runModelRound(model, CUTOFF_PROMPT)
+  console.log(`\n  ── ${model} (${upstreamModelIds.get(model) || "?"}) ──`)
   console.log(`  截止: ${cutoff.error ? `ERROR ${cutoff.error.code}` : cutoff.reply.trim().replace(/\s+/g, " ").slice(0, 160)}`)
   for (const [name, prompt] of PROBES) {
-    const probe = await run(model, prompt)
-    const text = probe.error ? `ERROR ${probe.error.code}` : probe.reply.trim().replace(/\s+/g, " ").slice(0, 120)
-    console.log(`  ${name.padEnd(14)} ${text}`)
+    const probe = await runModelRound(model, prompt)
+    const probeSummary = probe.error ? `ERROR ${probe.error.code}` : probe.reply.trim().replace(/\s+/g, " ").slice(0, 120)
+    console.log(`  ${name.padEnd(14)} ${probeSummary}`)
   }
 }
 
 console.log("\n" + "=".repeat(70))
 console.log("④ 积分账本里的资源摘要（最近 5 条）")
 const ledgerResponse = await fetch(new URL(`${PATHS.ledger}?page=1&page_size=5`, BASE), {
-  headers: authHeaders(auth.access, device),
+  headers: authHeaders(loginResult.access, device),
 })
 if (!ledgerResponse.ok) throw new Error(`积分账本 HTTP ${ledgerResponse.status}`)
 const ledger = await ledgerResponse.json()

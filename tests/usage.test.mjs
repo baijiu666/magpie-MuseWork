@@ -34,7 +34,6 @@ test("旧 token 的 usage 不让刷新后的调用共享失败结果或回写缓
     fetchImpl: usageFetch({ balanceStatus: 401, onBalance: () => new Promise((resolve) => { releaseOld = resolve }) }),
     token: "old-token", accountId: "account",
   })
-  // 让旧请求先注册 pending。
   await new Promise((resolve) => setImmediate(resolve))
   const fresh = computeUsage({
     fetchImpl: usageFetch({ balance: 200, onBalance: () => { freshCalls += 1 } }),

@@ -73,14 +73,11 @@ test("isAuthFailure 有业务码时以业务码为准", () => {
 })
 
 test("signInHeaders：鉴权问题不标 kept，套餐/权限 403 才标", () => {
-  // 有业务码：只看码。
   assert.deepEqual(signInHeaders({ status: 401, upstreamCode: "USER_INVALID_TOKEN", message: "x" }), {})
   assert.deepEqual(signInHeaders({ status: 401, sessionExpired: true, message: "x" }), {})
   assert.deepEqual(signInHeaders({ status: 403, accountDisabled: true, message: "banned" }), {})
-  // 没有码：原文像登录问题也不能标 kept（以前 "Please sign in again" 会误标）。
   assert.deepEqual(signInHeaders({ status: 401, message: "Please sign in again" }), {})
   assert.deepEqual(signInHeaders({ status: 401, message: "登录已失效" }), {})
-  // 套餐/权限 403、非鉴权 401：保持登录态。
   assert.deepEqual(
     signInHeaders({ status: 403, upstreamCode: "PLAN_REQUIRED", message: "需要升级套餐" }),
     { "X-Magpie-Sign-In": "kept" },

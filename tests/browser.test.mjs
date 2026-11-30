@@ -31,7 +31,6 @@ test("parseMusaAuth 拒绝空值 / 非法 / 非 JWT", () => {
 test("parseMusaAuth 缺 expires_at 时用 JWT exp（没有 exp 则为 0）", () => {
   const cred = parseMusaAuth(JSON.stringify({ access_token: ACCESS }))
   assert.equal(cred.expires, 0)
-  // 没有 musa_uid 时，uid 从 JWT 的 user_id 声明里取。
   assert.equal(cred.uid, "92794729483")
 })
 
@@ -99,7 +98,6 @@ test("浏览器发现结果缓存，第二次不再查文件或注册表", (t) =
   const env = { MAGPIE_MUSEWORK_BROWSER: file }
   assert.equal(findBrowser("win32", env), file)
   fs.rmSync(file)
-  // 已删除的路径不能继续从缓存里返回真实浏览器路径。
   assert.notEqual(findBrowser("win32", env), file)
 })
 
