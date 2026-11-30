@@ -734,11 +734,14 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
               message: `今天已签到（连续 ${status.continuousDays} 天，本月已领 ${status.monthlyClaimed} 积分）`,
             }
           }
-          if (!status.claimable) {
-            return { outcome: "inactive", message: "当前没有可领取的每日奖励（活动未开启或已结束）" }
+          if (!status.available) {
+            return { outcome: "inactive", message: "当前没有可领取的每日奖励（活动未开启或已达上限）" }
           }
 
           const claimed = await claimDailyReward(fetchImpl, { token: auth.access, device })
+          if (claimed.unavailable) {
+            return { outcome: "inactive", message: "今日签到已开放，但上游暂未提供领取接口（rewards-center），已跳过" }
+          }
           clearUsageCache(cacheKeyOf(auth))
           if (claimed.alreadyClaimed || (claimed.claimedToday && claimed.grantedCredits === 0)) {
             return {

@@ -102,33 +102,33 @@ function fakeFetch({
     if (refreshStatus && url.endsWith("/api/v1/auth/tokens/refresh")) {
       return jsonResponse({ code: "USER_INVALID_TOKEN", message: "invalid token" }, refreshStatus)
     }
-    if (url.endsWith("/api/v1/daily-rewards/status")) {
+    if (url.includes("/api/v1/rewards-center/overview")) {
       return jsonResponse({
         data: {
-          server_now: Date.now(),
-          claimed_today: dailyClaimed,
-          claimable: !dailyClaimed,
-          continuous_days: dailyClaimed ? 1 : 0,
-          today_reward: dailyClaimed ? 100 : 50,
-          monthly_claimed: dailyClaimed ? 50 : 0,
-          next_claim_at: Date.now() + 3600_000,
-          reward_steps: [50, 100, 150, 200, 300],
+          credits: { total_earned: 1500, current_month_earned: 1500 },
+          checkin: {
+            available: !dailyClaimed,
+            claimed_today: dailyClaimed,
+            continuous_days: dailyClaimed ? 1 : 0,
+            today_reward_credits: dailyClaimed ? 100 : 50,
+            monthly_claimed_credits: dailyClaimed ? 50 : 0,
+          },
+          server_time: Date.now(),
         },
+        result: "ok",
       })
     }
-    if (url.endsWith("/api/v1/daily-rewards/claim")) {
+    if (url.endsWith("/api/v1/rewards-center/checkin/claim")) {
       return jsonResponse({
         data: {
           claimed_today: true,
-          claimable: false,
           continuous_days: 1,
-          today_reward: 100,
-          monthly_claimed: 50,
-          next_claim_at: Date.now() + 3600_000,
-          reward_steps: [50, 100, 150, 200, 300],
+          today_reward_credits: 100,
+          monthly_claimed_credits: 50,
           already_claimed: false,
           granted_credits: 50,
         },
+        result: "ok",
       })
     }
     if (url.includes("/api/v1/sessions/models")) {
@@ -850,7 +850,7 @@ test("checkin 可领取时真正领取并返回 claimed", async () => {
   assert.equal(result.credit, 50)
   assert.equal(result.streak, 1)
   assert.match(result.message, /签到成功，\+50 积分/)
-  assert.ok(calls.some((call) => call.url.endsWith("/api/v1/daily-rewards/claim") && call.method === "POST"))
+  assert.ok(calls.some((call) => call.url.endsWith("/api/v1/rewards-center/checkin/claim") && call.method === "POST"))
 })
 
 test("checkin 今天已领取时返回 done，不再发领取请求", async () => {
@@ -860,13 +860,13 @@ test("checkin 今天已领取时返回 done，不再发领取请求", async () =
   assert.equal(result.outcome, "done")
   assert.equal(result.streak, 1)
   assert.match(result.message, /今天已签到/)
-  assert.ok(!calls.some((call) => call.url.endsWith("/api/v1/daily-rewards/claim")))
+  assert.ok(!calls.some((call) => call.url.endsWith("/api/v1/rewards-center/checkin/claim")))
 })
 
 test("checkin 上游 401 → failed + 重新登录提示", async () => {
   const impl = async (input) => {
     const url = String(input?.url || input)
-    if (url.endsWith("/api/v1/daily-rewards/status")) {
+    if (url.includes("/api/v1/rewards-center/overview")) {
       return jsonResponse({ code: "USER_INVALID_TOKEN", message: "Invalid or expired token" }, 401)
     }
     return jsonResponse({ code: "NOT_FOUND", message: "not found" }, 404)
@@ -880,15 +880,16 @@ test("checkin 上游 401 → failed + 重新登录提示", async () => {
 test("checkin 活动不可领取但今天未签 → inactive（不误报「已签到」）", async () => {
   const impl = async (input) => {
     const url = String(input?.url || input)
-    if (url.endsWith("/api/v1/daily-rewards/status")) {
+    if (url.includes("/api/v1/rewards-center/overview")) {
       return jsonResponse({
         data: {
-          claimed_today: false,
-          claimable: false,
-          continuous_days: 0,
-          today_reward: 0,
-          monthly_claimed: 0,
-          reward_steps: [],
+          checkin: {
+            available: false,
+            claimed_today: false,
+            continuous_days: 0,
+            today_reward_credits: 0,
+            monthly_claimed_credits: 0,
+          },
         },
       })
     }
@@ -898,6 +899,29 @@ test("checkin 活动不可领取但今天未签 → inactive（不误报「已�
   const result = await plugin.auth.checkin(async () => authObject())
   assert.equal(result.outcome, "inactive")
   assert.match(result.message, /没有可领取的每日奖励/)
+})
+
+test("checkin 可领取但领取路由 404 → inactive，不再当成失败重试", async () => {
+  const calls = []
+  const impl = async (input, init = {}) => {
+    const url = String(input?.url || input)
+    calls.push({ url, method: String(init?.method || "GET").toUpperCase() })
+    if (url.includes("/api/v1/rewards-center/overview")) {
+      return jsonResponse({
+        data: { checkin: { available: true, claimed_today: false, today_reward_credits: 50 } },
+        result: "ok",
+      })
+    }
+    if (url.endsWith("/api/v1/rewards-center/checkin/claim")) {
+      return new Response("404 page not found", { status: 404, headers: { "Content-Type": "text/plain" } })
+    }
+    return jsonResponse({ code: "NOT_FOUND", message: "not found" }, 404)
+  }
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const result = await plugin.auth.checkin(async () => authObject())
+  assert.equal(result.outcome, "inactive")
+  assert.match(result.message, /暂未提供领取接口/)
+  assert.ok(calls.some((call) => call.url.endsWith("/api/v1/rewards-center/checkin/claim") && call.method === "POST"))
 })
 
 test("登录只保留浏览器登录与从本机导入两个入口", async () => {
