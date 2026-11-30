@@ -1,18 +1,3 @@
-// 额度卡片 + 每日奖励（签到）。
-//
-// 余额是数组（daily / bonus 两个池）：
-//   [{credit_type:"daily", total_credits:100, remaining_credits:91},
-//    {credit_type:"bonus", total_credits:200, remaining_credits:200}]
-//
-// 卡片只画一条「积分」：已用 = Σ(total-remaining)，总量 = Σtotal。
-// daily 池每天 00:00（北京时间）重置，所以带上 resetsAt。
-//
-// 每日奖励（网页版「每日奖励」面板，2026-11-15 真机实测）：
-//   GET  /api/v1/daily-rewards/status → {claimed_today,claimable,continuous_days,
-//        today_reward,monthly_claimed,next_claim_at,reward_steps}
-//   POST /api/v1/daily-rewards/claim  → 同样的字段 + {already_claimed,granted_credits}
-// 领取后 today_reward 变成「下一次」的奖励（D1 50 → D2 100）。
-
 import { remember } from "./cache.mjs"
 import { BASE, PATHS } from "./constants.mjs"
 import { upstreamError } from "./errors.mjs"
@@ -33,7 +18,6 @@ function formatCreditAmount(value) {
   return rounded.toLocaleString("en-US", { maximumFractionDigits: 2 })
 }
 
-/** 下一个北京时间 00:00（ISO 字符串；magpie 只认 ISO / 数字）。 */
 function nextBeijingMidnight(now = Date.now()) {
   const beijing = new Date(now + 8 * 3600_000)
   const next = Date.UTC(
@@ -50,12 +34,10 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
   const hit = usageCache.get(key)
   if (hit && Date.now() - hit.at < USAGE_TTL) {
     remember(usageCache, key, hit)
-    // 命中缓存也要把套餐并发上限交给调用方，否则新插件实例 60s 内闸门还是默认 1。
     if (hit.subscription && typeof onSubscription === "function") onSubscription(hit.subscription)
     return hit.value
   }
   const generation = generations.get(key) || 0
-  // 续期前后的 token 不能共用一次请求：旧 token 的 401 不能误伤新登录态。
   const inflight = pending.get(key)
   if (inflight?.token === token && inflight.generation === generation) {
     const value = await inflight.task
@@ -81,7 +63,6 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
     if (total > 0) {
       windows.push({
         name: "积分",
-        // used 是路由排序输入：必须给有限数字；超额时允许 >100。
         used: (used / total) * 100,
         amount: used,
         limit: total,
@@ -90,7 +71,6 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
         ...(hasDaily ? { resetsAt: nextBeijingMidnight() } : {}),
       })
     } else {
-      // 上限拿不到（没有 total）：只展示剩余，标 aside 不参与路由。
       windows.push({
         name: "积分",
         used: 0,
@@ -112,7 +92,6 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
   try {
     const { value, subscription } = await task
     record.subscription = subscription
-    // 签到/主动清理之后完成的旧请求，不能把过期余额或旧套餐重新写回。
     if ((generations.get(key) || 0) === generation && pending.get(key) === record) {
       if (subscription && typeof onSubscription === "function") onSubscription(subscription)
       remember(usageCache, key, { at: Date.now(), value, subscription })
@@ -138,7 +117,6 @@ export function clearUsageCache(accountKey = "") {
   }
 }
 
-/** status / claim 共用的每日奖励字段。 */
 function rewardOf(data) {
   return {
     claimedToday: data.claimed_today === true,
@@ -150,7 +128,6 @@ function rewardOf(data) {
   }
 }
 
-/** 每日奖励状态：GET /api/v1/daily-rewards/status */
 export async function fetchDailyRewardStatus(fetchImpl, { token, device, signal } = {}) {
   const data = await requestJsonOrThrow(fetchImpl, `${BASE}${PATHS.dailyStatus}`, {
     method: "GET",
@@ -165,7 +142,6 @@ export async function fetchDailyRewardStatus(fetchImpl, { token, device, signal 
   return rewardOf(data)
 }
 
-/** 领取每日奖励：POST /api/v1/daily-rewards/claim */
 export async function claimDailyReward(fetchImpl, { token, device, signal } = {}) {
   const data = await requestJsonOrThrow(fetchImpl, `${BASE}${PATHS.dailyClaim}`, {
     method: "POST",

@@ -1,12 +1,3 @@
-// 浏览器 CDP 登录：打开一个临时 Chromium profile，用户在官方页面登录，
-// 插件从 DevTools 协议读登录态。不复制粘贴、不读用户日常浏览器配置。
-//
-// MuseWork 网页版的登录态在：
-//   Cookie: refresh_token=…（HttpOnly）
-//   localStorage["musa_auth"] = {"access_token":"eyJ…","expires_at":1794…}（兜底）
-// 优先读 **浏览器级** Storage.getCookies（不 attach 页面、不碰 Runtime 域，最不容易被风控），
-// 拿到 refresh_token 后换 access_token；只有拿不到 cookie 时才回退到 Runtime.evaluate 读 localStorage。
-
 import { execFileSync, spawn } from "node:child_process"
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -52,7 +43,6 @@ function registryAppPath(exe) {
     `SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exe}`,
     `SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exe}`,
   ]
-  // 用绝对路径，避免 Git Bash PATH 里的 reg 包装吃掉反斜杠。
   const reg = join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe")
   for (const root of roots) {
     for (const tail of tails) {
@@ -125,7 +115,6 @@ export function browserCandidates(platformName = process.platform, env = process
   return [...new Set(candidates)]
 }
 
-/** 先查常见安装路径（快），都没有再翻注册表。 */
 export function findBrowser(
   platformName = process.platform,
   env = process.env,
@@ -159,7 +148,6 @@ export function findBrowser(
       }
     }
   }
-  // 只缓存命中结果；未安装浏览器/临时注册表故障不能被永久缓存。
   if (cacheable && result) {
     if (findBrowserCache.size >= 16) findBrowserCache.delete(findBrowserCache.keys().next().value)
     findBrowserCache.set(cacheKey, result)
@@ -167,7 +155,6 @@ export function findBrowser(
   return result
 }
 
-/** 解析 localStorage.musa_auth（纯函数，方便测试）。 */
 export function parseMusaAuth(raw, uidHint = "") {
   const cred = normalizeCredential(raw, {
     source: "browser",
@@ -175,7 +162,6 @@ export function parseMusaAuth(raw, uidHint = "") {
     requireJwt: true,
   })
   if (!cred) return null
-  // 网页登录的 uid 优先用 localStorage.musa_uid，没有再从 JWT 里取。
   return { ...cred, uid: cred.accountId }
 }
 
@@ -188,7 +174,6 @@ async function waitForFile(file, timeoutMs, signal) {
   return false
 }
 
-/** 等浏览器进程真正退出（Windows 删除 profile 前必须）。 */
 function waitChildExit(child, timeoutMs) {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
   return new Promise((resolve) => {
@@ -200,7 +185,6 @@ function waitChildExit(child, timeoutMs) {
     }
     const timer = setTimeout(() => {
       try { child.kill("SIGKILL") } catch { done(); return }
-      // 强杀之后也要等 exit，不能让删除 profile 与仍在运行的浏览器竞争。
       forceTimer = setTimeout(done, 5_000)
       child.once("exit", () => {
         clearTimeout(forceTimer)
@@ -344,20 +328,13 @@ export function refreshTokenOf(cookies) {
   return ""
 }
 
-/** 页面 cookie 里的 refresh 只在新值非空时覆盖 localStorage 里的值。 */
 export function mergePageRefresh(cred, cookies) {
   const token = refreshTokenOf(cookies)
   if (cred && token) cred.refresh = token
   return cred
 }
 
-/**
- * 读登录态；没有就返回 null。
- * 优先 **浏览器级** Storage.getCookies（不 attach 页面、不碰 Runtime 域），
- * 拿不到 refresh_token 再回退到页面里读 localStorage.musa_auth。
- */
 async function readLoginState(port, { fetchImpl = fetch, device, signal, cdpTimeoutMs, pageUrl, fetchDebug = fetch } = {}) {
-  // ① 浏览器级 cookie（最稳，也最不容易被 Turnstile 风控盯上）
   let browser = null
   try {
     browser = await browserClient(port, signal, cdpTimeoutMs, fetchDebug)
@@ -370,18 +347,15 @@ async function readLoginState(port, { fetchImpl = fetch, device, signal, cdpTime
           return { ...renewed, uid: renewed.accountId || "", source: "browser" }
         } catch (error) {
           if (signal?.aborted) throw error
-          // cookie 过期/被风控时退回页面 localStorage（里面可能还有可用 access_token）。
         }
       }
     }
   } catch (error) {
     if (signal?.aborted) throw error
-    // 浏览器级读不到就回退
   } finally {
     browser?.close()
   }
 
-  // ② 兜底：页面 localStorage.musa_auth
   let client = null
   try {
     client = await pageClient(port, signal, cdpTimeoutMs, pageUrl, fetchDebug)
@@ -414,7 +388,6 @@ async function readLoginState(port, { fetchImpl = fetch, device, signal, cdpTime
   }
 }
 
-/** 打开临时浏览器登录，返回 {access, refresh, expires, uid}；超时/取消会抛错。 */
 export async function chromiumLogin({
   browser, url, timeoutMs = 5 * 60 * 1000, signal, fetchImpl = fetch, device,
   spawnImpl = spawn, sleepImpl = sleep, cdpTimeoutMs = 5000, fetchDebug = fetch,
@@ -428,7 +401,6 @@ export async function chromiumLogin({
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-features=Translate",
-    // 关掉 AutomationControlled 的 Blink 特性，降低被 Turnstile 判成自动化的概率。
     "--disable-blink-features=AutomationControlled",
     url,
   ], { stdio: "ignore" })
@@ -461,7 +433,6 @@ export async function chromiumLogin({
     const port = Number(readFileSync(portFile, "utf8").split(/\r?\n/)[0])
     if (!Number.isFinite(port) || port <= 0) throw new Error("浏览器调试端口无效")
 
-    // 给页面一点时间加载（Turnstile / 登录页脚本）
     await sleepImpl(2000, deadlineSignal)
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
@@ -479,13 +450,10 @@ export async function chromiumLogin({
     throw new Error(`等待登录超时（${Math.max(1, Math.round(timeoutMs / 60_000))} 分钟）`)
   } finally {
     if (process.platform === "win32" && child.pid && child.exitCode === null && child.signalCode === null) {
-      // Chromium 会派生子进程；只 kill 父进程可能让临时 profile 仍被占用。
       const taskkill = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe")
       try { execFileSync(taskkill, ["/pid", String(child.pid), "/t", "/f"], { timeout: 5000, windowsHide: true, stdio: "ignore" }) } catch {}
     }
     try { child.kill("SIGTERM") } catch {}
-    // Windows 上浏览器退出后 profile 还被占用一会儿，先等进程真正退出再删；
-    // 删不掉的重试必须真的等，不能 unref（否则插件退出时目录残留）。
     await waitChildExit(child, 5_000)
     await removeProfile(profile)
   }

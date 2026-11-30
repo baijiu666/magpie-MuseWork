@@ -1,21 +1,3 @@
-// 上游 SSE → OpenAI chat.completion.chunk。
-//
-// MuseWork 的事件（2026-11-15 真机抓取）：
-//   event: user.content      回显用户消息（忽略）
-//   event: run.start         {run_id, group_id}
-//   event: turn.start        {id, parent_id}
-//   event: component.start   {component_type:"reply"|"reasoning"|"model_request"|"tool_call"|…}
-//   event: component.content {component_type, payload:{content_delta|delta, …}}
-//   event: component.end     {component_type:"reply", payload:{content, finish_reason?}}
-//   event: turn.end          {component_type:"AGENT_TURN"}
-//   event: run.end           {run_id}
-//   event: session.idle      {session_id, stats_delta:{credits,…}}
-//   event: error             {code:"BAD_REQUEST", message:"…"}
-//
-// 正文在 reply 的 content_delta；思考在 reasoning 的 delta。
-// 工具调用（tool_call）只在 reasoning 里展示：工具由服务端执行，payload.response
-// 才是结果，客户端不能执行。所以 assistant 消息不带 tool_calls，finish_reason 保持 stop。
-
 import { businessError, upstreamError } from "./errors.mjs"
 import { SSELines } from "./sse.mjs"
 
@@ -24,7 +6,6 @@ const KNOWN_FINISH = new Set(["stop", "length", "content_filter"])
 function finishReasonOf(value) {
   const text = String(value ?? "").trim().toLowerCase()
   if (!text) return ""
-  // 工具在服务端执行：tool_calls / function_call 对客户端等于本轮已完成。
   if (text === "tool_calls" || text === "function_call") return "stop"
   return KNOWN_FINISH.has(text) ? text : text === "max_tokens" ? "length" : "stop"
 }
@@ -33,7 +14,6 @@ function textOf(value) {
   return typeof value === "string" ? value : ""
 }
 
-/** 同一个工具调用的 start/content/end 可用组件 id 或 group id 任一匹配。 */
 function toolKeysOf(data) {
   const payload = data?.payload && typeof data.payload === "object" ? data.payload : {}
   return [...new Set([data?.id, payload.tool_call_group_id].map((value) => String(value || "")).filter(Boolean))]
@@ -55,13 +35,10 @@ export class MuseTranslator {
     this.finished = false
     this.ended = false
     this.finishReason = ""
-    // 每条 reply 组件是否收到过增量（component.end 兜底按组件判断，不能看整轮）。
     this.replyIds = new Set()
     this.activeReplyId = ""
-    // 上游工具由服务端执行：这里只把名称与参数写进 reasoning，不生成 OpenAI tool_calls。
     this.toolCalls = new Map()
     this.toolCallCount = 0
-    // 非流式：不序列化 SSE 帧，直接把增量累积成 chat.completion。
     this.collect = collect === true
     this.acc = { content: "", reasoning: "" }
   }
@@ -91,7 +68,6 @@ export class MuseTranslator {
     out.push(this.delta({ role: "assistant", content: "" }))
   }
 
-  /** 上游开始一个工具调用。 */
   toolStart(data, out) {
     const payload = data?.payload && typeof data.payload === "object" ? data.payload : {}
     const name = textOf(payload.tool_name) || "tool"
@@ -113,7 +89,6 @@ export class MuseTranslator {
     return null
   }
 
-  /** 工具参数是流式 JSON 片段（payload.content）；对象参数直接序列化后展示。 */
   toolContent(data, out) {
     const entry = this.toolEntryOf(data)
     const text = toolTextOf(data?.payload?.content)
@@ -121,7 +96,6 @@ export class MuseTranslator {
     out.push(this.delta({ reasoning_content: text }))
   }
 
-  /** 工具执行结束；payload.response 是服务端已经拿到的结果。 */
   toolEnd(data, out) {
     const entry = this.toolEntryOf(data)
     if (!entry) return
@@ -133,7 +107,6 @@ export class MuseTranslator {
     out.push(this.delta({ reasoning_content: `\n${preview ? `→ ${preview}…` : "→ 完成"}\n` }))
   }
 
-  /** 喂一段字节解码后的文本，返回已经转好的 OpenAI 帧。 */
   push(text) {
     const out = []
     if (this.finished) return out
@@ -144,7 +117,6 @@ export class MuseTranslator {
     return out
   }
 
-  /** 上游断流时只冲刷完整事件，不把半截回答当成成功结束。 */
   finish() {
     const out = []
     if (this.finished) return out
@@ -215,7 +187,6 @@ export class MuseTranslator {
       if (data?.component_type === "reply") {
         const reason = finishReasonOf(data?.payload?.finish_reason)
         if (reason) this.finishReason = reason
-        // component.end 的 payload.content 是完整正文；如果前面没收到增量，补一帧。
         const full = textOf(data?.payload?.content)
         const replyId = String(data?.id || "")
         const seen = this.replyIds.has(replyId) || (replyId === "" && this.replyIds.has(this.activeReplyId))
@@ -231,14 +202,12 @@ export class MuseTranslator {
     }
 
     if (event === "session.idle") { this.ended = true; this.finalize(out); return }
-    // user.content / turn.start / turn.end / 其他：忽略
   }
 
   finalize(out) {
     if (this.finished) return out
     this.finished = true
     this.start(out)
-    // 上游工具已在服务端执行，不能让客户端误以为还要回传工具结果。
     const finish = this.finishReason || "stop"
     out.push(this.frame({
       id: this.id,
@@ -251,7 +220,6 @@ export class MuseTranslator {
     return out
   }
 
-  /** 非流式：把 collect 的增量组装成 chat.completion。 */
   toCompletion(model = this.model) {
     const message = { role: "assistant", content: this.acc.content }
     if (this.acc.reasoning) message.reasoning_content = this.acc.reasoning
@@ -269,4 +237,3 @@ export class MuseTranslator {
     return this.finished
   }
 }
-

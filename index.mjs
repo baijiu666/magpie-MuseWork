@@ -1,14 +1,3 @@
-// magpie 插件：MuseWork（Muse AI 的 AI 工作伙伴）
-//
-// 上游是 MuseWork 桌面端（musa-bridge 10.0.3）自己的私有后端：
-//   · 登录：浏览器登录 / 从本机客户端导入；Bearer + refresh_token Cookie
-//   · 目录：GET /api/v1/sessions/models
-//   · 对话：POST /api/v1/chat/completions（有状态智能体，SSE）
-//   · 额度：GET /api/v1/credits/balance + /api/v1/subscription
-//
-// 协议取证：解包 MuseWork-10.0.3-x64.exe → app.asar → dist-electron/main.cjs 与
-// dist/assets/*.js。端点、请求体字段、SSE 事件名都能在客户端自己的代码里逐字找到。
-
 import { createHash } from "node:crypto"
 
 import { raceAbort } from "./src/async.mjs"
@@ -65,7 +54,6 @@ const CATALOG_FAIL_TTL = 60_000
 const PLAN_TTL = 5 * 60_000
 const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
 const DEFAULT_TTL_MS = 365 * 24 * 3600_000
-// 每个插件实例注册自己的缓存清理器（_internal.clearCaches 在模块作用域调用）。
 const cacheCleaners = new Set()
 
 const CACHE_DISPOSE = Symbol("musework.cacheDispose")
@@ -137,7 +125,6 @@ async function readJsonBody(input, init) {
   return {}
 }
 
-/** OAuth callback 共用收尾：宿主取消时中止登录，错误转成 failed，结束一律释放登录流程。 */
 function createOauthCallback(start, controller) {
   return async (_value, { signal } = {}) => {
     const abortOnSignal = () => controller.abort()
@@ -166,28 +153,21 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
   const catalogCache = new Map()
   const planCache = new Map()
   let catalogGeneration = 0
-  // 本机导入游标：账号 → refresh/access 指纹；同一账号换了新登录态可再次导入。
   const importedLocalAccounts = new Map()
   const localImportsInFlight = new Set()
   const refreshPending = new Map()
   const streamIdleMs = Number.isFinite(options?.streamIdleMs) && options.streamIdleMs > 0
     ? options.streamIdleMs
     : undefined
-  // 账号级并发闸门：上游套餐 max_concurrent_sessions 是**每账号**的，
-  // 所以按 uid 各建一个；多个账号同时用时互不排队。
   const limiters = new Map()
   const limiterSeen = new Map()
   const limiterLimits = new Map()
-  // 宿主没有「账号登出」回调：超过 30 分钟没再出现的账号从全局并发数里剔除。
-  // 只剔除空闲的（没有在飞/排队的请求），避免长流式请求结束后冒出第二个闸门。
   const ACCOUNT_IDLE_TTL = 30 * 60_000
   const dropLimiter = (key) => {
     const removed = limiters.delete(key)
     limiterSeen.delete(key)
     return removed
   }
-  // 宿主契约：maxConcurrency 是「每个账号」的并发，maxAccounts 才是同时活跃账号数。
-  // 取活跃账号中的最大限额；免费账号仍由自己的 limiter 单独限制为 1。
   const recomputeMaxConcurrency = () => {
     const now = Date.now()
     let maxLimit = DEFAULT_MAX_CONCURRENCY
@@ -206,15 +186,12 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
   }
   const limiterOf = (auth) => {
     const key = cacheKeyOf(auth) || "default"
-    // 先记活跃时间，再创建/重算，否则第 65 个新闸门会被误认为闲置 30 分钟。
     limiterSeen.set(key, Date.now())
     let limiter = limiters.get(key)
     if (!limiter) {
-      // 空闲淘汰不能丢掉已付费套餐的限额，重建时沿用上次已知值。
       limiter = createLimiter(limiterLimits.get(key) ?? DEFAULT_MAX_CONCURRENCY)
       limiters.set(key, limiter)
       if (limiters.size > 64) {
-        // 只淘汰最久没出现的空闲闸门；正在跑/排队的账号不能拆，否则会多出一个并发槽。
         let victim = ""
         let victimSeen = Infinity
         for (const [oldKey, old] of limiters) {
@@ -231,7 +208,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
     }
     return limiter
   }
-  /** 账号明确失效（刷新 401 / 请求 401）时移除它的闸门；还有请求在飞就先留着。 */
   const forgetLimiter = (auth) => {
     const key = cacheKeyOf(auth) || "default"
     const limiter = limiters.get(key)
@@ -290,7 +266,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
     else limiterOf(auth)
   }
 
-  /** 同一 refresh_token 只允许一个续期请求：上游换发后旧 access 会立即失效。 */
   const refreshShared = (refreshToken, signal) => {
     const key = tokenFingerprint(refreshToken)
     let task = refreshPending.get(key)
@@ -303,7 +278,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
     return raceAbort(task, signal)
   }
 
-  /** 用 token 换 magpie 登录态；已过期或 401 时用 refresh 续一次。 */
   async function completeLogin(cred, { signal } = {}) {
     let current = {
       access: String(cred?.access ?? "").trim(),
@@ -346,7 +320,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
       remember(catalogCache, key, hit)
       return { models: hit.models, live: hit.live !== false }
     }
-    // single-flight：并发的 /models 请求共用一次目录拉取。
     const pending = catalogPending.get(key)
     if (pending) return raceAbort(pending, signal)
     const generation = catalogGeneration
@@ -359,7 +332,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
         }
         return { models, live: true }
       } catch (error) {
-        // 鉴权失败不能被静态表吞掉，否则账号看起来正常、聊天时才失败。
         if (isAuthFailure(error)) throw error
         const fallback = hit?.models ?? staticModels()
         const live = hit?.live === true
@@ -375,7 +347,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
     return raceAbort(task, signal)
   }
 
-  /** 套餐层级：目录不可用时用来挡住 Free 账号请求付费静态模型。 */
   async function loadPlan(auth, { signal } = {}) {
     const key = cacheKeyOf(auth)
     const hit = planCache.get(key)
@@ -397,7 +368,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
         return tier
       } catch (error) {
         if (isAuthFailure(error)) throw error
-        // 套餐未知时放行：目录故障不能连带把付费账号一起挡住。
         return ""
       }
     })().finally(() => {
@@ -407,7 +377,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
     return raceAbort(task, signal)
   }
 
-  /** 目录不是实时数据时，静态表里的付费模型只给非 Free 账号。 */
   async function planUpgradeErrorOf(modelKey, live, auth, { signal } = {}) {
     if (live || !staticModelNeedsPaidPlan(modelKey)) return null
     const tier = await loadPlan(auth, { signal })
@@ -416,18 +385,14 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
   }
 
   const instance = {
-    // ═══ ① provider + 静态模型表 ═════════════════════════════════════
     config: async (cfg) => {
       cfg.provider ??= {}
       cfg.provider[PROVIDER] ??= {
         name: PROVIDER_NAME,
         npm: SDK,
         api: API_BASE,
-        // 未登录也要有内容，否则显示 "0 models"
         models: staticModels(),
         searches: false,
-        // 上游自己回答 web_search 吗？MuseWork 是智能体，会自己联网；
-        // 但 magpie 的 web_search 工具是另一套，交给宿主即可。
       }
     },
 
@@ -435,7 +400,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
       provider: PROVIDER,
       icon: ICON,
       get maxConcurrency() {
-        // 每次读取时顺手剔除长时间没出现的账号（登出后没有回调）。
         recomputeMaxConcurrency()
         return maxConcurrency
       },
@@ -443,8 +407,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
         recomputeMaxConcurrency()
         return maxAccounts
       },
-      // 续期提前量 = 所有活跃账号剩余寿命最小值的一半，最少 1 分钟、最多 24 小时。
-      // 多账号时按最短寿命计算，避免刚同步过长 token 的账号把短 token 账号挤到过期。
       get refreshLead() {
         const now = Date.now()
         let minRemaining = Infinity
@@ -460,14 +422,11 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
         return Math.min(Math.max(Math.floor(remaining / 2), 60_000), 24 * 3600_000)
       },
 
-      // ═══ ② 登录 ═══════════════════════════════════════════════════
       methods: [
         {
-          // 官方网页版登录：密码 / Google / Apple / 人机验证全部交给 museai.im 自己处理。
           type: "oauth",
           label: LOGIN_LABELS.browser,
           async authorize() {
-            // authorize 必须立刻返回；找浏览器 / 等登录都放在 callback 里。
             const controller = new AbortController()
             const login = Promise.resolve()
               .then(() => {
@@ -508,11 +467,8 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
           type: "oauth",
           label: LOGIN_LABELS.local,
           async authorize() {
-            // authorize 里不能 await 用户/网络：读文件放 callback。
-            // 本机有多个账号时，每次点这个登录方式导入下一个；全部导入后再点会提示。
             const controller = new AbortController()
             let probe = null
-            // 只有宿主真正调用 callback 才读取/续期，用户点开又取消时不碰任何 token。
             const start = () => {
               probe ??= Promise.resolve().then(async () => {
                 controller.signal.throwIfAborted()
@@ -541,7 +497,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
                     return result
                   } catch (error) {
                     if (controller.signal.aborted) throw error
-                    // 单个账号失效（比如过期且没有 refresh）不能挡住后面的好账号。
                     lastError = error
                   } finally {
                     localImportsInFlight.delete(key)
@@ -565,7 +520,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
         },
       ],
 
-      // ═══ ③ 续期 ═══════════════════════════════════════════════════
       async refresh(auth) {
         const refreshToken = String(auth?.refresh || "").trim()
         if (!refreshToken) return undefined
@@ -583,13 +537,11 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
             importedLocalAccounts.delete(cacheKeyOf(auth))
             throw Object.assign(new Error("MuseWork 登录已失效，请重新登录"), { signIn: "expired" })
           }
-          // 宿主契约：undefined = 保留旧 token，稍后重试。
           console.warn(`[magpie-musework] 续期失败，保留旧登录态等待重试：${error?.message ?? error}`)
           return undefined
         }
       },
 
-      // ═══ ④ 请求接管 ═══════════════════════════════════════════════
       async loader(getAuth) {
         const auth = await getAuth()
         if (!auth?.access) {
@@ -687,9 +639,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
 
             let release = null
             try {
-              // 先做内容/图片校验，非法请求不占用账号并发、也不访问 /agents。
               const content = buildContent(body.messages)
-              // 实时目录明确排除的模型会被服务端静默降级，直接拒绝，避免答非所选/错扣额度。
               const catalog = await loadCatalog(fresh, { signal })
               if (catalog.live && !catalogHasUsable(catalog.models)) {
                 return errorResponse("MuseWork 当前套餐没有可用模型", 403, CODES.planRequired)
@@ -706,9 +656,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
                 signal,
                 cacheKey: cacheKeyOf(fresh),
               })
-              // 上游免费套餐 max_concurrent_sessions = 1：同一账号的 turn 串行，
-              // 超出的请求在这里排队（否则「测试模型」一次并发 5 个会回
-              // CONCURRENT_SESSION_LIMIT_EXCEEDED）。
               release = await limiterOf(fresh).acquire(signal)
               return await museChat({
                 fetchImpl,
@@ -744,7 +691,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
         }
       },
 
-      // ═══ ⑤ 额度 ═══════════════════════════════════════════════════
       async usage(getAuth) {
         const auth = await getAuth()
         if (!auth?.access) return { error: "未登录", windows: [] }
@@ -776,7 +722,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
         }
       },
 
-      // ═══ ⑥ 签到：每日奖励（D1 50 → D2 100 → … → D5+ 300）══════════
       async checkin(getAuth) {
         const auth = await getAuth()
         if (!auth?.access) return { outcome: "failed", message: "未登录" }
@@ -794,7 +739,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
           }
 
           const claimed = await claimDailyReward(fetchImpl, { token: auth.access, device })
-          // 领取会改变余额；让额度卡片下一次立刻重新拉，而不是等 60s 缓存。
           clearUsageCache(cacheKeyOf(auth))
           if (claimed.alreadyClaimed || (claimed.claimedToday && claimed.grantedCredits === 0)) {
             return {
@@ -825,7 +769,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
       },
     },
 
-    // ═══ ⑦ 每账号模型目录 ═══════════════════════════════════════════
     provider: {
       id: PROVIDER,
       async models(_fallback, { auth } = {}) {
@@ -836,7 +779,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
     },
 
   }
-  // 清理器只被 WeakRef 持有：插件实例被宿主回收后不会再永久保留缓存和凭据。
   Object.defineProperty(instance, CACHE_DISPOSE, { value: clearInstanceCaches })
   for (const ref of cacheCleaners) if (!ref.deref()) cacheCleaners.delete(ref)
   cacheCleaners.add(new WeakRef(instance))
@@ -845,7 +787,6 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
 
 export default MuseWorkAuthPlugin
 
-// 诊断口：脚本 / 测试可以复用这些内部件，但不会改变插件行为。
 export const _internal = Object.freeze({
   PROVIDER,
   staticModels,

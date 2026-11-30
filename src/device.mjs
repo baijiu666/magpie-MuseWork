@@ -1,9 +1,3 @@
-// 设备身份：MuseWork 的 X-Device-ID。
-//
-// 桌面端的 device.id 是 6 位字母数字（config.json 的 device.id，实测 "ZAXfJF"）。
-// 服务端只把它当「同一个客户端」的标记，不校验格式；插件自己生成并持久化一份，
-// 保证同一台机器每次登录都是同一个设备（换设备会影响会话归属与风控画像）。
-
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -18,11 +12,6 @@ function magpieConfigDir(env = process.env) {
   return env.MAGPIE_CONFIG_DIR?.trim() || path.join(os.homedir(), ".config", "magpie")
 }
 
-/**
- * 本机 MuseWork 客户端的数据目录候选（支持 MAGPIE_MUSEWORK_HOME 覆盖）。
- * 官方客户端的 .musa 位于用户目录，三个平台都适用；另外兼容 Electron
- * 标准 userData 位置，客户端若改用系统目录也能导入。
- */
 export function localAppHomes(env = process.env, platformName = process.platform) {
   const override = env.MAGPIE_MUSEWORK_HOME?.trim()
   if (override) return [override]
@@ -40,7 +29,6 @@ export function localAppHomes(env = process.env, platformName = process.platform
   return [...new Set(homes)]
 }
 
-/** 用户目录名（main.cjs 的 Nr()：sha256("musa-browser-v1\0"+uid).slice(0,32)）。 */
 export function localUserDirName(uid) {
   const text = String(uid ?? "").trim()
   if (!text) return ""
@@ -51,16 +39,11 @@ function randomId(length = 12) {
   const bytes = randomBytes(length * 2)
   let out = ""
   for (let byteIndex = 0; byteIndex < bytes.length && out.length < length; byteIndex += 1) {
-    // 取模偏差可以忽略：只用于设备标记，不用于安全随机。
     out += ALPHABET[bytes[byteIndex] % ALPHABET.length]
   }
   return out
 }
 
-/**
- * 读取（或创建）插件自己的设备身份。
- * 文件：~/.config/magpie/musework-device.json
- */
 export function loadDevice(env = process.env) {
   const dir = magpieConfigDir(env)
   const file = path.join(dir, "musework-device.json")
@@ -68,7 +51,6 @@ export function loadDevice(env = process.env) {
   const id = typeof existing?.id === "string" ? existing.id.trim() : ""
   if (/^[A-Za-z0-9._-]{1,128}$/u.test(id)) {
     const device = { id, created: existing?.created ?? 0 }
-    // 旧版本曾写入主机名/用户名；保留 id，但清掉无用的机器 PII。
     if ("name" in existing || "username" in existing) {
       try {
         fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -88,7 +70,6 @@ export function loadDevice(env = process.env) {
     fs.writeFileSync(file, `${JSON.stringify(device, null, 2)}\n`, { mode: 0o600 })
     fs.chmodSync(file, 0o600)
   } catch {
-    // 写不进去也照常返回：设备标记丢了只会换一个 id，不影响登录。
   }
   return device
 }

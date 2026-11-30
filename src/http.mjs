@@ -1,17 +1,9 @@
-// HTTP 小工具：请求头、JSON 请求、Set-Cookie 解析。
-//
-// 桌面端的请求头顺序（main.cjs 的 chat stream service）：
-//   config.headers（默认空） → X-Device-Type: desktop → X-Device-ID → X-Environment-ID
-//   → X-Language → X-Timezone → Accept: text/event-stream
-// 缺任何一个都不影响鉴权（2026-11-15 实测），但保持一致可以少踩风控。
-
 import { abortError } from "./async.mjs"
 import { ApiError, httpError, upstreamError } from "./errors.mjs"
 
 const DEFAULT_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024
 
-/** 设备头：X-Device-ID 必填时由调用方保证非空。 */
 function deviceHeaders(device = {}) {
   const headers = {}
   const id = String(device.id ?? "").trim()
@@ -20,7 +12,6 @@ function deviceHeaders(device = {}) {
   return headers
 }
 
-/** 鉴权头：Bearer access_token。 */
 export function authHeaders(token, device = {}) {
   return {
     ...deviceHeaders(device),
@@ -32,7 +23,6 @@ export function jsonHeaders(token, device = {}) {
   return { ...authHeaders(token, device), "Content-Type": "application/json" }
 }
 
-/** 读 Set-Cookie 里的某个 cookie（Node 18+ 的 getSetCookie 兼容写法）。 */
 export function cookieValue(headers, name) {
   if (!headers) return ""
   let list = []
@@ -46,7 +36,6 @@ export function cookieValue(headers, name) {
     list = []
   }
   for (const item of list) {
-    // 没有 getSetCookie 时可能拿到合并的 Set-Cookie；按 Cookie 对查找，别漏掉排在后面的值。
     for (const match of String(item || "").matchAll(/(?:^|,)\s*([^=;,\s]+)=([^;]*)/gu)) {
       if (match[1] !== name) continue
       const value = match[2].trim().replace(/^"|"$/gu, "")
@@ -74,10 +63,6 @@ function withTimeout(signal, timeoutMs) {
   }
 }
 
-/**
- * 发一个 JSON 请求并尽力解析响应体。
- * 返回 { response, body }；HTTP 非 2xx **不抛**，由调用方决定怎么映射。
- */
 export async function requestJson(fetchImpl, url, {
   method = "GET",
   headers = {},
@@ -105,14 +90,12 @@ export async function requestJson(fetchImpl, url, {
   }
 }
 
-/** 发 JSON 请求；HTTP 非 2xx 转成 ApiError，成功时返回解包后的 data。 */
 export async function requestJsonOrThrow(fetchImpl, url, options) {
   const { response, body } = await requestJson(fetchImpl, url, options)
   if (!response.ok) throw httpError(response.status, body)
   return unwrap(body)
 }
 
-/** 流式读响应体，超过 maxBytes 立即取消；不再先整份读进内存。 */
 export async function readLimitedText(response, maxBytes) {
   const limitText = `MuseWork 响应超过 ${Math.round(maxBytes / 1024)} KiB 上限`
   const declared = Number(response.headers?.get?.("content-length"))
@@ -140,7 +123,6 @@ export async function readLimitedText(response, maxBytes) {
   }
 }
 
-/** 解包 {data,result:"ok"} 或裸对象。 */
 export function unwrap(body) {
   if (body && typeof body === "object" && "data" in body) return body.data
   return body

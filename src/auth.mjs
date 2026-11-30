@@ -1,12 +1,3 @@
-// 登录 / 续期 / 本机客户端导入。
-//
-// 两条登录路径：
-//   ① 浏览器登录：打开 museai.im，从 CDP 读 refresh_token / localStorage（src/browser.mjs）
-//   ② 从本机 MuseWork 客户端导入：读用户目录 .musa 下的全部账号（零输入）
-//
-// 续期：POST /api/v1/auth/tokens/refresh，Cookie: refresh_token=…
-// 上游会换发 access_token（旧的立即失效），refresh_token 不轮转。
-
 import fs from "node:fs"
 import path from "node:path"
 
@@ -16,7 +7,6 @@ import { readJsonFile } from "./files.mjs"
 import { authHeaders, cookieValue, jsonHeaders, requestJson, unwrap } from "./http.mjs"
 import { localAppHomes, localUserDirName } from "./device.mjs"
 
-/** 解 JWT 的 payload（不验签，只读声明）。 */
 export function jwtPayload(token) {
   const text = String(token ?? "").trim()
   const part = text.split(".")[1]
@@ -45,16 +35,6 @@ export function tokenExpiresAt(token) {
   return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0
 }
 
-/**
- * 凭据归一化：客户端 auth-token.json 与网页 localStorage.musa_auth 共用。
- *
- * @param {unknown} value 对象或 JSON 字符串
- * @param {object} [options]
- * @param {string} [options.source] 来源标记（active / account / legacy / users / browser）
- * @param {string} [options.accountId] 外部已知 uid（如 localStorage.musa_uid），优先于 JWT 声明
- * @param {boolean} [options.requireJwt] true：access 必须是 JWT 形状（网页 localStorage 用）
- * @param {boolean} [options.checkSession] true：客户端 token 文件检查 credential_session.loggedIn
- */
 export function normalizeCredential(value, {
   source = "",
   accountId = "",
@@ -84,14 +64,9 @@ export function normalizeCredential(value, {
   }
 }
 
-/**
- * 读取本机 MuseWork 客户端的**全部**登录态：active-account → accounts.json
- * → 旧布局 → users/*。支持 Windows / macOS / Linux 的用户目录与 Electron 数据目录。
- */
 export function readLocalAccounts(env = process.env, platformName = process.platform) {
   const out = []
   const seen = new Set()
-  // 同一个 auth-token.json 可能既在 active 路径又被 users/* 扫到：只读一次。
   const files = new Map()
   const readFileOnce = (file) => {
     if (!files.has(file)) files.set(file, readJsonFile(file))
@@ -110,7 +85,6 @@ export function readLocalAccounts(env = process.env, platformName = process.plat
 
   const homes = localAppHomes(env, platformName)
   const homeAccounts = new Map()
-  // 已登出账号按全部 home 的并集排除，避免 A 目录标记登出、B 目录旧 token 又被导入。
   const signedOutDirs = new Set()
   const signedOutIds = new Set()
   for (const home of homes) {
@@ -148,7 +122,6 @@ export function readLocalAccounts(env = process.env, platformName = process.plat
       push(legacy)
     }
 
-    // 其余账号：users/* 按 auth-token.json 的 mtime 从新到旧。
     try {
       const usersDir = path.join(home, "users")
       const names = fs.readdirSync(usersDir).filter((name) => /^[a-f0-9]{32}$/.test(name))
@@ -162,13 +135,11 @@ export function readLocalAccounts(env = process.env, platformName = process.plat
         if (!signedOutDirs.has(name)) push(credOf(file, "users"))
       }
     } catch {
-      // 没有客户端数据目录：走浏览器登录
     }
   }
   return out
 }
 
-/** 当前账号资料：GET /api/v1/users/self */
 export async function fetchSelf(fetchImpl, token, device, { signal } = {}) {
   const { response, body } = await requestJson(fetchImpl, `${BASE}${PATHS.self}`, {
     method: "GET",
@@ -183,7 +154,6 @@ export async function fetchSelf(fetchImpl, token, device, { signal } = {}) {
   return data
 }
 
-/** 续期：POST /api/v1/auth/tokens/refresh */
 export async function refreshAccess(fetchImpl, refreshToken, device, { signal } = {}) {
   const token = String(refreshToken ?? "").trim().replace(/^"|"$/gu, "")
   if (!token) throw upstreamError("没有 refresh_token，无法续期", 401, { code: "session_expired" })
@@ -212,14 +182,12 @@ export async function refreshAccess(fetchImpl, refreshToken, device, { signal } 
   }
   return {
     access,
-    // refresh_token 不轮转；万一服务端给了新的，优先用新的。
     refresh: cookieValue(response.headers, "refresh_token") || token,
     expires: Date.now() + expiresIn * 1000,
     accountId: userIdOf(access),
   }
 }
 
-/** 手机号打码：138****8000（认 0086 / +86 前缀，已打码的值保持原样）。 */
 export function maskPhone(value) {
   let digits = String(value ?? "").trim().replace(/\D/gu, "")
   if (!digits) return ""
@@ -229,7 +197,6 @@ export function maskPhone(value) {
   return `${digits.slice(0, 3)}****${digits.slice(-4)}`
 }
 
-/** 卡片显示名：邮箱 > 昵称 > 用户名；纯手机号打码。 */
 export function accountNameOf(profile) {
   const email = typeof profile?.email === "string" ? profile.email.trim() : ""
   if (email) return email
@@ -239,7 +206,6 @@ export function accountNameOf(profile) {
   return /^\+?\d[\d\s-]{5,}$/u.test(username) ? maskPhone(username) : username
 }
 
-/** 登录成功 → magpie 的 {type:"success", …}。 */
 export function successPayload(profile, cred) {
   const name = accountNameOf(profile)
   const uid = profile?.id || userIdOf(cred.access) || ""
