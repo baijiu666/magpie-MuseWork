@@ -26,6 +26,16 @@ magpie plugin add github:baijiu666/magpie-MuseWork
 npm test
 ```
 
+## 每日签到
+
+上游已把每日奖励接口从 `/api/v1/daily-rewards/*` 迁到 `/api/v1/rewards-center/*`：
+
+- 状态：`GET /api/v1/rewards-center/overview?timezone=<IANA>`，读 `checkin.available`
+- 领取：当前网页客户端没有暴露领取写接口；`available=false` 时插件直接返回 `inactive`，
+  不再每 30 分钟重试一次 404
+
+上游恢复领取接口后，把 `src/constants.mjs` 里的 `rewardsClaim` 指向实际路径即可。
+
 ## License
 
 MIT
