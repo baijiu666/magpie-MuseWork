@@ -191,11 +191,15 @@ export async function fetchSubscription(fetchImpl, { token, device, signal } = {
   if (!data || typeof data !== "object") throw upstreamError("MuseWork 套餐响应为空", 502, { internal: true })
   const concurrency = Number(data?.quota?.max_concurrent_tasks)
   const sessions = Number(data?.quota?.max_concurrent_sessions)
+  const monthly = Number(data?.quota?.monthly_credits ?? data?.monthly_credits_granted)
+  const periodEnd = Number(data?.current_period_end)
   return {
     plan: typeof data.tier_label === "string" ? data.tier_label : "",
     planTier: typeof data.plan_tier === "string" ? data.plan_tier.trim().toLowerCase() : "",
     maxConcurrentTasks: Number.isInteger(concurrency) && concurrency > 0 ? concurrency : 0,
     maxConcurrentSessions: Number.isInteger(sessions) && sessions > 0 ? sessions : 0,
+    monthlyCredits: Number.isFinite(monthly) && monthly > 0 ? monthly : 0,
+    currentPeriodEnd: Number.isFinite(periodEnd) && periodEnd > 0 ? periodEnd * 1000 : 0,
   }
 }
 

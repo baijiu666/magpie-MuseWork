@@ -139,7 +139,8 @@ function createOauthCallback(start, controller) {
   }
 }
 
-export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
+export const MuseWorkAuthPlugin = async (ctx = {}, options = {}) => {
+  const magpie = ctx?.magpie
   const fetchImpl = typeof options?.fetch === "function" ? options.fetch : fetch
   const findBrowserImpl = typeof options?.findBrowser === "function" ? options.findBrowser : findBrowser
   const device = loadDevice()
@@ -693,7 +694,7 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
         const auth = await getAuth()
         if (!auth?.access) return { error: "未登录", windows: [] }
         try {
-          return await computeUsage({
+          const value = await computeUsage({
             fetchImpl,
             token: auth.access,
             device,
@@ -708,6 +709,10 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
               }
             },
           })
+          return {
+            ...value,
+            ...(magpie?.cardActions ? { actions: [{ id: "open-site", label: "官网" }] } : {}),
+          }
         } catch (error) {
           if (error?.accountDisabled) {
             return { error: "MuseWork 账号已被封禁/禁用", windows: [] }
@@ -718,6 +723,11 @@ export const MuseWorkAuthPlugin = async (_ctx = {}, options = {}) => {
           }
           return { error: String(error?.message ?? error), windows: [] }
         }
+      },
+
+      async action(_getAuth, _provider, { id } = {}) {
+        if (id === "open-site") return { url: BASE }
+        throw new Error(`未知操作：${id}`)
       },
 
     },

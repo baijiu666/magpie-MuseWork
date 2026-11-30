@@ -26,6 +26,30 @@ function nextBeijingMidnight(now = Date.now()) {
   return new Date(next).toISOString()
 }
 
+function creditWindow(name, total, remaining, { aside = false, resetsAt } = {}) {
+  const base = {
+    name,
+    unit: "积分",
+    ...(aside ? { aside: true } : {}),
+    ...(resetsAt ? { resetsAt } : {}),
+  }
+  if (total > 0) {
+    const used = Math.max(0, total - remaining)
+    return {
+      ...base,
+      used: (used / total) * 100,
+      amount: used,
+      limit: total,
+      display: `${formatCreditAmount(remaining)} / ${formatCreditAmount(total)} 积分`,
+    }
+  }
+  return {
+    ...base,
+    balance: remaining,
+    display: `${formatCreditAmount(remaining)} 积分`,
+  }
+}
+
 export async function computeUsage({ fetchImpl, token, device, signal, accountId = "", onSubscription } = {}) {
   const key = String(accountId || token || "").slice(-64)
   const hit = usageCache.get(key)
@@ -51,31 +75,40 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
       fetchSubscription(fetchImpl, { token, device, signal }).catch(() => null),
     ])
 
-    const total = balance.reduce((sum, item) => sum + nonNegativeNumber(item.total_credits), 0)
-    const remaining = balance.reduce((sum, item) => sum + nonNegativeNumber(item.remaining_credits), 0)
-    const used = Math.max(0, total - remaining)
-    const hasDaily = balance.some((item) => String(item.credit_type) === "daily")
+    const totals = new Map()
+    for (const item of balance) {
+      const type = String(item.credit_type ?? "").trim().toLowerCase() || "other"
+      const row = totals.get(type) ?? { total: 0, remaining: 0 }
+      row.total += nonNegativeNumber(item.total_credits)
+      row.remaining += nonNegativeNumber(item.remaining_credits)
+      totals.set(type, row)
+    }
+    const rows = [...totals.values()]
+    const remaining = rows.reduce((sum, row) => sum + row.remaining, 0)
+    const daily = totals.get("daily") ?? { total: 0, remaining: 0 }
+    const bonus = totals.get("bonus") ?? { total: 0, remaining: 0 }
+    const monthly = totals.get("monthly") ?? { total: 0, remaining: 0 }
+    const periodEnd = subscription?.currentPeriodEnd > 0
+      ? new Date(subscription.currentPeriodEnd).toISOString()
+      : undefined
 
-    const windows = []
-    if (total > 0) {
-      windows.push({
-        name: "积分",
-        used: (used / total) * 100,
-        amount: used,
-        limit: total,
-        unit: "积分",
-        display: `${formatCreditAmount(remaining)} / ${formatCreditAmount(total)} 积分`,
-        ...(hasDaily ? { resetsAt: nextBeijingMidnight() } : {}),
-      })
-    } else {
-      windows.push({
-        name: "积分",
-        used: 0,
-        aside: true,
+    const windows = [
+      {
+        name: "总余额",
+        balance: remaining,
         unit: "积分",
         display: `${formatCreditAmount(remaining)} 积分`,
-      })
-    }
+      },
+      creditWindow("每日刷新积分", daily.total, daily.remaining, {
+        aside: true,
+        resetsAt: nextBeijingMidnight(),
+      }),
+      creditWindow("奖励余额", bonus.total, bonus.remaining, { aside: true }),
+      creditWindow("每月积分余额", monthly.total, monthly.remaining, {
+        aside: true,
+        ...(periodEnd ? { resetsAt: periodEnd } : {}),
+      }),
+    ]
 
     const value = {
       ...(accountId ? { user: String(accountId) } : {}),

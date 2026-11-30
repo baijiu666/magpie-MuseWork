@@ -396,18 +396,29 @@ test("provider.models 用实时目录", async () => {
   assert.equal(models["deepseek-v4-1-flash"].capabilities.reasoning, true)
 })
 
-test("usage 给出积分窗口", async () => {
+test("usage 按官网拆分总余额、每日、奖励与每月窗口", async () => {
   const { impl } = fakeFetch()
   const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
   const usage = await plugin.auth.usage(async () => authObject())
   assert.equal(usage.plan, "Free")
-  assert.equal(usage.windows.length, 1)
-  const window = usage.windows[0]
-  assert.equal(window.name, "积分")
-  assert.equal(window.amount, 9)
-  assert.equal(window.limit, 300)
-  assert.ok(Number.isFinite(window.used))
-  assert.match(window.display, /291 \/ 300 积分/)
+  assert.deepEqual(usage.windows.map((item) => item.name), ["总余额", "每日刷新积分", "奖励余额", "每月积分余额"])
+  assert.equal(usage.windows[0].balance, 291)
+  assert.equal(usage.windows[0].display, "291 积分")
+  assert.equal(usage.windows[1].amount, 9)
+  assert.equal(usage.windows[1].limit, 100)
+  assert.equal(usage.windows[1].aside, true)
+  assert.ok(usage.windows[1].resetsAt)
+  assert.equal(usage.windows[2].amount, 0)
+  assert.equal(usage.windows[2].limit, 200)
+  assert.equal(usage.windows[3].balance, 0)
+})
+
+test("卡片官网按钮返回 museai.im", async () => {
+  const { impl } = fakeFetch()
+  const plugin = await MuseWorkAuthPlugin({ magpie: { cardActions: true } }, { fetch: impl })
+  const usage = await plugin.auth.usage(async () => authObject())
+  assert.deepEqual(usage.actions, [{ id: "open-site", label: "官网" }])
+  assert.deepEqual(await plugin.auth.action(async () => authObject(), {}, { id: "open-site" }), { url: "https://museai.im" })
 })
 
 test("两个账号未拉额度时 maxAccounts=2，maxConcurrency 仍是每账号 1", async () => {
