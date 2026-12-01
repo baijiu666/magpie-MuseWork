@@ -24,6 +24,9 @@ const WIN_REGISTRY_BROWSERS = [
   "Maxthon.exe",
   "UCBrowser.exe",
   "Quark.exe",
+  "browser.exe",
+  "whale.exe",
+  "Arc.exe",
 ]
 
 function which(name, env = process.env, platformName = process.platform) {
@@ -69,6 +72,7 @@ function winBrowserPaths(env) {
     under(programFiles, ["Google", "Chrome", "Application", "chrome.exe"]),
     under(programFilesX86, ["Google", "Chrome", "Application", "chrome.exe"]),
     under(local, ["Google", "Chrome", "Application", "chrome.exe"]),
+    under(local, ["Google", "Chrome SxS", "Application", "chrome.exe"]),
     under(local, ["Chromium", "Application", "chrome.exe"]),
     under(programFiles, ["Chromium", "Application", "chrome.exe"]),
     under(programFilesX86, ["Chromium", "Application", "chrome.exe"]),
@@ -88,8 +92,12 @@ function winBrowserPaths(env) {
     under(local, ["liebao", "liebao.exe"]),
     under(local, ["UCBrowser", "Application", "UCBrowser.exe"]),
     under(local, ["Quark", "Quark.exe"]),
+    under(local, ["Yandex", "YandexBrowser", "Application", "browser.exe"]),
+    under(local, ["Naver", "Naver Whale", "Application", "whale.exe"]),
+    under(local, ["Arc", "Arc.exe"]),
     under(programFilesX86, ["Microsoft", "Edge", "Application", "msedge.exe"]),
     under(programFiles, ["Microsoft", "Edge", "Application", "msedge.exe"]),
+    under(local, ["Microsoft", "Edge", "Application", "msedge.exe"]),
   ].filter(Boolean)
 }
 
@@ -100,14 +108,36 @@ export function browserCandidates(platformName = process.platform, env = process
   if (platformName === "darwin") {
     candidates.push(
       "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
       "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
       "/Applications/Chromium.app/Contents/MacOS/Chromium",
       "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+      "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
+      "/Applications/Opera.app/Contents/MacOS/Opera",
+      "/Applications/Yandex.app/Contents/MacOS/Yandex",
+      "/Applications/Whale.app/Contents/MacOS/Whale",
+      "/Applications/Arc.app/Contents/MacOS/Arc",
     )
   } else if (platformName === "win32") {
     candidates.push(...winBrowserPaths(env))
   } else {
-    for (const name of ["google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"]) {
+    candidates.push(
+      "/usr/bin/google-chrome-stable",
+      "/usr/bin/google-chrome",
+      "/usr/bin/google-chrome-beta",
+      "/opt/google/chrome/chrome",
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+      "/snap/bin/chromium",
+      "/usr/bin/microsoft-edge",
+      "/usr/bin/microsoft-edge-stable",
+      "/usr/bin/brave-browser",
+      "/usr/bin/vivaldi",
+      "/usr/bin/vivaldi-stable",
+      "/usr/bin/opera",
+      "/usr/bin/yandex-browser",
+    )
+    for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser", "vivaldi", "opera", "yandex-browser"]) {
       const found = which(name, env, platformName)
       if (found) candidates.push(found)
     }
