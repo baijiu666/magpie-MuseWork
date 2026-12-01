@@ -1,6 +1,6 @@
 {
   "name": "@baijiu666/magpie-musework",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "magpie-MuseWork：把 MuseWork（Muse AI 的 AI 工作伙伴）接进 magpie。",
   "type": "module",
   "main": "./index.mjs",
