@@ -436,6 +436,7 @@ export async function chromiumLogin({
   ], { stdio: "ignore" })
   let spawnError = null
   let done = false
+  let portReady = false
   const childController = new AbortController()
   const failStartup = (error) => {
     spawnError ||= error instanceof Error ? error : new Error("浏览器未能启动")
@@ -444,6 +445,10 @@ export async function chromiumLogin({
   child.once("error", failStartup)
   child.once("exit", (code, signal) => {
     if (done) return
+    if (!portReady) {
+      failStartup(new Error("登录窗口已在运行，请关闭后重试"))
+      return
+    }
     failStartup(new Error(code === 0
       ? "浏览器已关闭，登录未完成"
       : `浏览器已关闭（退出码 ${code ?? signal ?? "unknown"}），登录未完成`))
@@ -462,6 +467,7 @@ export async function chromiumLogin({
     }
     const port = Number(readFileSync(portFile, "utf8").split(/\r?\n/)[0])
     if (!Number.isFinite(port) || port <= 0) throw new Error("浏览器调试端口无效")
+    portReady = true
 
     await sleepImpl(2000, deadlineSignal)
     const deadline = Date.now() + timeoutMs

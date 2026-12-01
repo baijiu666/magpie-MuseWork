@@ -208,3 +208,29 @@ test("refreshTokenOf 只认 museai.im 的 refresh_token", () => {
   assert.equal(refreshTokenOf(null), "")
   assert.equal(refreshTokenOf([]), "")
 })
+
+test("登录启动参数关闭自动化特征，临时 profile 结束后删除", async () => {
+  let args = []
+  const child = new EventEmitter()
+  Object.assign(child, { pid: null, exitCode: null, signalCode: null })
+  child.kill = () => { child.exitCode = 0; child.emit("exit", 0); return true }
+  const spawnImpl = (_exe, list) => {
+    args = list
+    queueMicrotask(() => child.emit("exit", 0))
+    return child
+  }
+  await assert.rejects(
+    chromiumLogin({
+      browser: "fake-browser", url: "https://museai.im/chat", timeoutMs: 5000,
+      spawnImpl,
+    }),
+    /登录窗口已在运行，请关闭后重试/,
+  )
+  const profile = args[0].slice("--user-data-dir=".length)
+  assert.ok(profile.startsWith(os.tmpdir()), "profile 应建在系统临时目录")
+  assert.ok(args.includes("--disable-blink-features=AutomationControlled"))
+  assert.ok(args.includes("--no-first-run"))
+  assert.ok(args.includes("--no-default-browser-check"))
+  assert.ok(!args.some((arg) => arg.startsWith("--enable-automation")))
+  assert.equal(fs.existsSync(profile), false)
+})
