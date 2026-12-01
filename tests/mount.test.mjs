@@ -396,12 +396,13 @@ test("provider.models 用实时目录", async () => {
   assert.equal(models["deepseek-v4-1-flash"].capabilities.reasoning, true)
 })
 
-test("usage 按官网拆分总余额、每日、奖励与每月窗口", async () => {
+test("usage 只显示非零的总余额、每日、奖励窗口", async () => {
   const { impl } = fakeFetch()
   const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
   const usage = await plugin.auth.usage(async () => authObject())
   assert.equal(usage.plan, "Free")
-  assert.deepEqual(usage.windows.map((item) => item.name), ["总余额", "每日刷新积分", "奖励余额", "每月积分余额"])
+  assert.equal(usage.domain, "museai.im")
+  assert.deepEqual(usage.windows.map((item) => item.name), ["总余额", "每日刷新积分", "奖励余额"])
   assert.equal(usage.windows[0].amount, 9)
   assert.equal(usage.windows[0].limit, 300)
   assert.equal(usage.windows[0].display, "291 / 300 积分")
@@ -411,9 +412,14 @@ test("usage 按官网拆分总余额、每日、奖励与每月窗口", async ()
   assert.ok(usage.windows[1].resetsAt)
   assert.equal(usage.windows[2].amount, 0)
   assert.equal(usage.windows[2].limit, 200)
-  assert.equal(usage.windows[3].amount, 0)
-  assert.equal(usage.windows[3].limit, 0)
-  assert.equal(usage.windows[3].display, "0 / 0 积分")
+})
+
+test("usage 给老账号补 domain，卡片可显示官网", async () => {
+  const { impl } = fakeFetch()
+  const plugin = await MuseWorkAuthPlugin({}, { fetch: impl })
+  const auth = authObject()
+  await plugin.auth.usage(async () => auth)
+  assert.equal(auth.domain, "museai.im")
 })
 
 test("卡片官网按钮返回 museai.im", async () => {

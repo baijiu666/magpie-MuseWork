@@ -107,10 +107,17 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
       }),
     ]
 
+    const visibleWindows = windows.filter((window) => {
+      const limit = Number(window.limit) || 0
+      const amount = Number(window.amount) || 0
+      const balance = Number(window.balance) || 0
+      return limit > 0 || amount > 0 || balance > 0
+    })
+
     const value = {
       ...(accountId ? { user: String(accountId) } : {}),
       ...(subscription?.plan ? { plan: subscription.plan } : {}),
-      windows,
+      windows: visibleWindows,
     }
     return { value, subscription }
   })()

@@ -547,6 +547,7 @@ export const MuseWorkAuthPlugin = async (ctx = {}, options = {}) => {
           importedLocalAccounts.clear()
           return {}
         }
+        if (!auth.domain) auth.domain = new URL(BASE).host
         syncTtl(auth)
 
         return {
@@ -693,6 +694,7 @@ export const MuseWorkAuthPlugin = async (ctx = {}, options = {}) => {
       async usage(getAuth) {
         const auth = await getAuth()
         if (!auth?.access) return { error: "未登录", windows: [] }
+        if (!auth.domain) auth.domain = new URL(BASE).host
         try {
           const value = await computeUsage({
             fetchImpl,
@@ -711,6 +713,7 @@ export const MuseWorkAuthPlugin = async (ctx = {}, options = {}) => {
           })
           return {
             ...value,
+            domain: auth.domain || new URL(BASE).host,
             ...(magpie?.cardActions ? { actions: [{ id: "open-site", label: "官网" }] } : {}),
           }
         } catch (error) {
