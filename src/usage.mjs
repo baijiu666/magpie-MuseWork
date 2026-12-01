@@ -26,18 +26,18 @@ function nextBeijingMidnight(now = Date.now()) {
   return new Date(next).toISOString()
 }
 
-function creditWindow(name, total, remaining, { aside = false, resetsAt } = {}) {
+function creditWindow(name, total, remaining, { aside = false, resetsAt, zeroAsBar = false } = {}) {
   const base = {
     name,
     unit: "积分",
     ...(aside ? { aside: true } : {}),
     ...(resetsAt ? { resetsAt } : {}),
   }
-  if (total > 0) {
-    const used = Math.max(0, total - remaining)
+  if (total > 0 || zeroAsBar) {
+    const used = total > 0 ? Math.max(0, total - remaining) : 0
     return {
       ...base,
-      used: (used / total) * 100,
+      used: total > 0 ? (used / total) * 100 : 0,
       amount: used,
       limit: total,
       display: `${formatCreditAmount(remaining)} / ${formatCreditAmount(total)} 积分`,
@@ -84,6 +84,7 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
       totals.set(type, row)
     }
     const rows = [...totals.values()]
+    const totalCredits = rows.reduce((sum, row) => sum + row.total, 0)
     const remaining = rows.reduce((sum, row) => sum + row.remaining, 0)
     const daily = totals.get("daily") ?? { total: 0, remaining: 0 }
     const bonus = totals.get("bonus") ?? { total: 0, remaining: 0 }
@@ -93,12 +94,7 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
       : undefined
 
     const windows = [
-      {
-        name: "总余额",
-        balance: remaining,
-        unit: "积分",
-        display: `${formatCreditAmount(remaining)} 积分`,
-      },
+      creditWindow("总余额", totalCredits, remaining),
       creditWindow("每日刷新积分", daily.total, daily.remaining, {
         aside: true,
         resetsAt: nextBeijingMidnight(),
@@ -106,6 +102,7 @@ export async function computeUsage({ fetchImpl, token, device, signal, accountId
       creditWindow("奖励余额", bonus.total, bonus.remaining, { aside: true }),
       creditWindow("每月积分余额", monthly.total, monthly.remaining, {
         aside: true,
+        zeroAsBar: true,
         ...(periodEnd ? { resetsAt: periodEnd } : {}),
       }),
     ]
