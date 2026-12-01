@@ -278,6 +278,7 @@ test("successPayload 把资料映射成 magpie 登录态", () => {
   assert.equal(payload.refresh, "r")
   assert.equal(payload.accountId, "user@example.com")
   assert.equal(payload.uid, "10000000001")
+  assert.equal(payload.domain, "museai.im")
   assert.equal(payload.metadata.email, "user@example.com")
   assert.equal(payload.metadata.source, "active")
 })

@@ -216,6 +216,7 @@ export function successPayload(profile, cred) {
     expires: cred.expires || tokenExpiresAt(cred.access) || 0,
     ...(name ? { accountId: name } : {}),
     ...(uid ? { uid } : {}),
+    domain: new URL(BASE).host,
     metadata: {
       ...(profile?.email ? { email: profile.email } : {}),
       ...(profile?.nickname ? { name: profile.nickname } : {}),

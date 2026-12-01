@@ -41,7 +41,7 @@ test("旧 token 的 usage 不让刷新后的调用共享失败结果或回写缓
     accountId: "account",
   })
   releaseOld()
-  assert.equal((await fresh).windows[0].balance, 200)
+  assert.equal((await fresh).windows[0].limit, 200)
   await assert.rejects(old, (error) => error.status === 401)
   assert.equal(freshCalls, 1)
 })
@@ -73,12 +73,12 @@ test("清理后完成的旧 usage 不能重新写入缓存，也不删除替代�
   let freshCalls = 0
   const fetchFresh = usageFetch({ balance: 200, onBalance: () => { freshCalls += 1 } })
   const fresh = computeUsage({ fetchImpl: fetchFresh, token: "token", accountId: "account" })
-  assert.equal((await fresh).windows[0].balance, 200)
+  assert.equal((await fresh).windows[0].limit, 200)
   assert.equal(freshCalls, 1)
   releaseOld()
   await old
   const cached = await computeUsage({ fetchImpl: fetchFresh, token: "token", accountId: "account" })
-  assert.equal(cached.windows[0].balance, 200)
+  assert.equal(cached.windows[0].limit, 200)
   assert.equal(freshCalls, 1)
 })
 
@@ -99,7 +99,7 @@ test("清理后同 token 的新调用不再加入旧的 pending", async (t) => {
     token: "same-token",
     accountId: "account",
   })
-  assert.equal((await fresh).windows[0].balance, 200)
+  assert.equal((await fresh).windows[0].limit, 200)
   assert.equal(freshCalls, 1)
   releaseOld()
   await old
@@ -108,7 +108,7 @@ test("清理后同 token 的新调用不再加入旧的 pending", async (t) => {
     token: "same-token",
     accountId: "account",
   })
-  assert.equal(cached.windows[0].balance, 200)
+  assert.equal(cached.windows[0].limit, 200)
 })
 
 test("清理后完成的旧套餐不再回写 limiter 回调", async (t) => {
@@ -134,5 +134,5 @@ test("余额鉴权失败不会被可选的套餐故障吞掉；套餐故障仍�
   t.after(() => clearUsageCache())
   await assert.rejects(computeUsage({ fetchImpl: usageFetch({ balanceStatus: 401, subscriptionStatus: 500 }), token: "token", accountId: "auth" }), (error) => error.status === 401)
   const value = await computeUsage({ fetchImpl: usageFetch({ subscriptionStatus: 500 }), token: "token", accountId: "degraded" })
-  assert.equal(value.windows[0].balance, 100)
+  assert.equal(value.windows[0].limit, 100)
 })
